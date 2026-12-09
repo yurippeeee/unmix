@@ -33,7 +33,8 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
             val raw = File(workDir, "input.f32")
             // 0〜10%: デコード / 10〜100%: 分離
             AudioDecoder.decodeToRawFile(ctx, uri, raw, { isStopped }) { report(it * 10f, "デコード中") }
-            ModelProvider.create().use { model ->
+            report(10f, "モデル読み込み中")
+            ModelProvider.create(ctx).use { model ->
                 ChunkedSeparator.run(raw, model, tmpOut, isCancelled = { isStopped }) {
                     report(10f + it * 90f, "分離中")
                 }

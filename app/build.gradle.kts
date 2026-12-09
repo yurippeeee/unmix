@@ -42,6 +42,10 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+    // モデル（assets/*.onnx）は無圧縮で格納
+    androidResources {
+        noCompress += "onnx"
+    }
     buildFeatures {
         compose = true
     }
@@ -63,4 +67,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

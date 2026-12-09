@@ -112,5 +112,7 @@ class PassthroughModel : StemModel {
 }
 
 object ModelProvider {
-    fun create(): StemModel = PassthroughModel()
+    /** モデルが同梱されていれば ONNX 版、なければデモ版 */
+    fun create(context: android.content.Context): StemModel =
+        if (OnnxDemucsModel.isBundled(context)) OnnxDemucsModel.load(context) else PassthroughModel()
 }
