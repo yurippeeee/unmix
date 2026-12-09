@@ -180,6 +180,7 @@ private fun ResultCard(r: ResultState, vm: MainViewModel) {
             }
         }
     }
+    ChordCard(r.chords, r.positionMs, onSeek = vm::seekTo)
 }
 
 private fun formatMs(ms: Long): String {

@@ -15,6 +15,7 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import app.unmix.audio.AudioDecoder
 import app.unmix.audio.StemPlayer
+import app.unmix.chords.ChordStore
 import app.unmix.separation.SeparationWorker
 import app.unmix.separation.Stem
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +43,7 @@ data class ResultState(
     val isPlaying: Boolean = false,
     val positionMs: Long = 0,
     val durationMs: Long = 0,
+    val chords: List<app.unmix.chords.ChordSegment>? = null, // null = 解析中
 )
 
 data class UiState(
@@ -136,8 +138,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     modelDescription = File(dir, SeparationWorker.MODEL_DESC_FILE).takeIf { f -> f.exists() }?.readText() ?: "",
                     stems = stems,
                     durationMs = p.totalFrames * 1000 / AudioDecoder.TARGET_RATE,
+                    chords = ChordStore.load(dir),
                 )
             )
+        }
+        // 古い結果などでコード解析が無ければ、ここで解析する
+        if (_state.value.result?.chords == null) {
+            viewModelScope.launch {
+                val segs = withContext(Dispatchers.Default) {
+                    runCatching { ChordStore.analyzeAndSave(dir) }.getOrDefault(emptyList())
+                }
+                _state.update { it.copy(result = it.result?.copy(chords = segs)) }
+            }
         }
     }
 

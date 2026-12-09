@@ -12,6 +12,7 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import app.unmix.audio.AudioDecoder
+import app.unmix.chords.ChordStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -36,10 +37,14 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
             report(10f, "モデル読み込み中")
             ModelProvider.create(ctx).use { model ->
                 ChunkedSeparator.run(raw, model, tmpOut, isCancelled = { isStopped }) {
-                    report(10f + it * 90f, "分離中")
+                    report(10f + it * 85f, "分離中")
                 }
                 File(tmpOut, SOURCE_NAME_FILE).writeText(name)
                 File(tmpOut, MODEL_DESC_FILE).writeText(model.description)
+            }
+            // 95〜100%: コード解析
+            runCatching {
+                ChordStore.analyzeAndSave(tmpOut) { report(95f + it * 5f, "コード解析中") }
             }
             resultDir(ctx).deleteRecursively()
             if (!tmpOut.renameTo(resultDir(ctx))) error("結果の保存に失敗しました")
