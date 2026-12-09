@@ -12,7 +12,9 @@ GitHub の **Actions** タブ → 最新の「Build debug APK」→ **Artifacts*
 
 debug 署名鍵はリポジトリに固定（`app/debug.keystore`）なので、新しい APK を上書きインストールできます。
 
-## 状態
+## 仕組み
 
-- [x] UI・デコード・分割処理・再生・保存・Actions ビルド
-- [ ] Demucs (htdemucs_6s) の ONNX 変換と組み込み（現在はデモモード：「その他」に原曲を出力）
+- 分離モデル: Demucs `htdemucs_6s` を ONNX に変換（`tools/export_htdemucs.py`、Actions 上で実行・キャッシュ）
+  - STFT / iSTFT はモデルの外に出し、アプリ側（`HtDemucsDsp.kt`）で計算
+  - 重みは fp16 で保存（約60MB、fp32 比 SNR 約78dB）し、APK に同梱
+- 推論: ONNX Runtime Android（CPU）。7.8秒ずつ 25% 重ねて処理し、クロスフェードで結合
