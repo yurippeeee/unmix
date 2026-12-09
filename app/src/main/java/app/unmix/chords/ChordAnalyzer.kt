@@ -67,8 +67,8 @@ object ChordAnalyzer {
     }
 
     /** モノラル波形からクロマ列を作る（テスト用） */
-    fun chromaOf(signal: FloatArray): Pair<List<FloatArray>, List<Float>> {
-        val cg = Chromagram(75.0, 2000.0)
+    fun chromaOf(signal: FloatArray, bass: Boolean = false): Pair<List<FloatArray>, List<Float>> {
+        val cg = if (bass) Chromagram(35.0, 300.0) else Chromagram(75.0, 2000.0)
         val block = FloatArray(HOP)
         val frames = mutableListOf<FloatArray>()
         val rms = mutableListOf<Float>()
@@ -171,33 +171,79 @@ object ChordAnalyzer {
         path[t - 1] = score.indices.maxBy { score[it] }
         for (f in t - 1 downTo 1) path[f - 1] = back[f][path[f]]
 
-        // 区間にまとめる
-        val segs = mutableListOf<ChordSegment>()
+        // 同じ状態が続く区間にまとめ、短すぎる区間は前に吸収する
+        val runs = mutableListOf<IntArray>() // [startFrame, endFrame, state]
         var start = 0
         for (f in 1..t) {
             if (f == t || path[f] != path[start]) {
-                val chord = if (path[start] == s - 1) null else CHORDS[path[start]]
-                segs += ChordSegment(frameMs(start), frameMs(f), chord)
+                val last = runs.lastOrNull()
+                val shortRun = frameMs(f) - frameMs(start) < MIN_SEGMENT_MS
+                if (last != null && (last[2] == path[start] || shortRun)) last[1] = f
+                else runs += intArrayOf(start, f, path[start])
                 start = f
             }
         }
-        return mergeShort(segs)
-    }
-
-    private fun frameMs(f: Int): Long = maxOf(0L, (f.toLong() * HOP + HOP - N / 2) * 1000 / SAMPLE_RATE)
-
-    private fun mergeShort(segs: List<ChordSegment>): List<ChordSegment> {
+        // 構成音・ベース音が変わったところでも区間を分ける
         val out = mutableListOf<ChordSegment>()
-        for (seg in segs) {
-            val last = out.lastOrNull()
-            when {
-                last != null && last.chord == seg.chord -> out[out.size - 1] = last.copy(endMs = seg.endMs)
-                last != null && seg.endMs - seg.startMs < MIN_SEGMENT_MS -> out[out.size - 1] = last.copy(endMs = seg.endMs)
-                else -> out += seg
+        for ((a, b, state) in runs) {
+            val chord = if (state == s - 1) null else CHORDS[state]
+            if (chord == null) {
+                out += ChordSegment(frameMs(a), frameMs(b), emptyList(), null)
+                continue
+            }
+            val sig = IntArray(b - a) { i ->
+                val (notes, bass) = notesOf(smoothed, bassN, a + i, a + i + 1, chord)
+                notes.fold(0) { acc, n -> acc or (1 shl n) } or (bass shl 12)
+            }
+            // 多数決フィルタでちらつきを抑える
+            val filtered = IntArray(sig.size) { i ->
+                (maxOf(0, i - 3)..minOf(sig.size - 1, i + 3)).map { sig[it] }
+                    .groupingBy { it }.eachCount().maxBy { it.value }.key
+            }
+            val subs = mutableListOf<IntArray>()
+            var st = 0
+            for (i in 1..filtered.size) {
+                if (i == filtered.size || filtered[i] != filtered[st]) {
+                    val last = subs.lastOrNull()
+                    if (last != null && frameMs(a + i) - frameMs(a + st) < MIN_SEGMENT_MS) last[1] = a + i
+                    else subs += intArrayOf(a + st, a + i)
+                    st = i
+                }
+            }
+            for ((sa, sb) in subs) {
+                val (notes, bass) = notesOf(smoothed, bassN, sa, sb, chord)
+                val seg = ChordSegment(frameMs(sa), frameMs(sb), notes, ChordNamer.name(notes.toSet(), bass))
+                val last = out.lastOrNull()
+                if (last != null && last.notes == seg.notes) out[out.size - 1] = last.copy(endMs = seg.endMs)
+                else out += seg
             }
         }
         return out
     }
+
+    /** フレーム区間 [a, b) で鳴っている音名（ベースが先頭）とベース音 */
+    private fun notesOf(
+        chroma: List<FloatArray>, bassN: List<FloatArray>?, a: Int, b: Int, chord: Chord,
+    ): Pair<List<Int>, Int> {
+        val m = FloatArray(12)
+        for (f in a until b) for (k in 0 until 12) m[k] += chroma[f][k]
+        val mx = m.max()
+        val tones = chord.pitchClasses
+        val picked = (0 until 12)
+            .filter { m[it] >= 0.55f * mx || (it in tones && m[it] >= 0.3f * mx) }
+            .sortedByDescending { m[it] }
+            .take(5)
+        var bassPc = chord.root
+        if (bassN != null) {
+            val bm = FloatArray(12)
+            for (f in a until b) for (k in 0 until 12) bm[k] += bassN[f][k]
+            val bi = bm.indices.maxBy { bm[it] }
+            if (bm[bi] / (b - a) > 0.3f) bassPc = bi
+        }
+        return (picked + bassPc).distinct().sortedBy { (it - bassPc + 12) % 12 } to bassPc
+    }
+
+    private fun frameMs(f: Int): Long = maxOf(0L, (f.toLong() * HOP + HOP - N / 2) * 1000 / SAMPLE_RATE)
 
     private fun smooth(x: List<FloatArray>, r: Int): List<FloatArray> = x.indices.map { i ->
         val v = FloatArray(12)
@@ -222,21 +268,27 @@ object ChordAnalyzer {
 
     fun toJson(segs: List<ChordSegment>, source: String): String {
         val arr = JSONArray()
-        for (s in segs) arr.put(
-            JSONObject().put("s", s.startMs).put("e", s.endMs)
-                .put("r", s.chord?.root ?: -1).put("q", s.chord?.quality?.name ?: "")
-        )
-        return JSONObject().put("source", source).put("chords", arr).toString()
+        for (seg in segs) {
+            val o = JSONObject().put("s", seg.startMs).put("e", seg.endMs).put("n", JSONArray(seg.notes))
+            seg.label?.let { o.put("r", it.root).put("x", it.suffix).put("b", it.bass) }
+            arr.put(o)
+        }
+        return JSONObject().put("v", FORMAT_VERSION).put("source", source).put("chords", arr).toString()
     }
 
     fun fromJson(text: String): List<ChordSegment> {
-        val arr = JSONObject(text).getJSONArray("chords")
+        val root = JSONObject(text)
+        require(root.optInt("v") == FORMAT_VERSION) { "old format" }
+        val arr = root.getJSONArray("chords")
         return List(arr.length()) {
             val o = arr.getJSONObject(it)
-            val r = o.getInt("r")
-            ChordSegment(o.getLong("s"), o.getLong("e"), if (r < 0) null else Chord(r, Quality.valueOf(o.getString("q"))))
+            val n = o.getJSONArray("n")
+            val label = if (o.has("r")) ChordLabel(o.getInt("r"), o.getString("x"), o.getInt("b")) else null
+            ChordSegment(o.getLong("s"), o.getLong("e"), List(n.length()) { i -> n.getInt(i) }, label)
         }
     }
+
+    private const val FORMAT_VERSION = 2
 }
 
 /** WavWriter 形式（44バイトヘッダ・16bitステレオ）の WAV をモノラルで順に読む */

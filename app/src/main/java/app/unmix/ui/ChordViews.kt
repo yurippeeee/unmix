@@ -17,6 +17,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -28,9 +29,9 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import app.unmix.chords.Chord
 import app.unmix.chords.ChordSegment
 import app.unmix.chords.GuitarVoicings
+import app.unmix.chords.NOTE_NAMES
 
 private val NOTE_NAMES_JA = mapOf(
     "C" to "ド", "C#" to "ド#", "D" to "レ", "Eb" to "ミb", "E" to "ミ", "F" to "ファ",
@@ -47,27 +48,28 @@ fun ChordCard(chords: List<ChordSegment>?, positionMs: Long, onSeek: (Long) -> U
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 return@Column
             }
-            val named = chords.filter { it.chord != null }
+            val named = chords.filter { !it.isSilent }
             if (named.isEmpty()) {
                 Text("コードを検出できませんでした", style = MaterialTheme.typography.bodyMedium)
                 return@Column
             }
             val curIdx = chords.indexOfLast { it.startMs <= positionMs }.coerceAtLeast(0)
-            val current = chords[curIdx].chord
-            val next = chords.drop(curIdx + 1).firstOrNull { it.chord != null && it.chord != current }?.chord
+            val current = chords[curIdx]
+            val next = chords.drop(curIdx + 1).firstOrNull { !it.isSilent && it.notes != current.notes }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                if (current != null) {
-                    ChordDiagram(current, Modifier.size(120.dp, 150.dp))
+                if (!current.isSilent) {
+                    ChordDiagram(current.notes, current.label?.root ?: current.notes.first(), Modifier.size(120.dp, 150.dp))
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(current.name, fontSize = 40.sp, fontWeight = FontWeight.Bold)
-                        Text("構成音: " + current.notes.joinToString("・"), style = MaterialTheme.typography.bodyMedium)
-                        Text(
-                            current.notes.joinToString("・") { NOTE_NAMES_JA[it] ?: it },
-                            style = MaterialTheme.typography.bodySmall,
-                        )
+                        Text(current.displayName, fontSize = 36.sp, fontWeight = FontWeight.Bold)
+                        val names = current.notes.map { NOTE_NAMES[it] }
+                        Text("構成音: " + names.joinToString("・"), style = MaterialTheme.typography.bodyMedium)
+                        Text(names.joinToString("・") { NOTE_NAMES_JA[it] ?: it }, style = MaterialTheme.typography.bodySmall)
+                        if (current.label == null) {
+                            Text("（コード名なし）", style = MaterialTheme.typography.bodySmall)
+                        }
                         next?.let {
-                            Text("次: ${it.name}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
+                            Text("次: ${it.displayName}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
                         }
                     }
                 } else {
@@ -79,10 +81,10 @@ fun ChordCard(chords: List<ChordSegment>?, positionMs: Long, onSeek: (Long) -> U
             val scroll = rememberScrollState()
             Row(Modifier.horizontalScroll(scroll), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (seg in named) {
-                    val active = seg.chord == current && seg.startMs <= positionMs && positionMs < seg.endMs
+                    val active = seg.startMs <= positionMs && positionMs < seg.endMs
                     AssistChip(
                         onClick = { onSeek(seg.startMs) },
-                        label = { Text("${seg.chord!!.name}  ${formatTime(seg.startMs)}") },
+                        label = { Text("${seg.displayName}  ${formatTime(seg.startMs)}") },
                         colors = if (active) AssistChipDefaults.assistChipColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer
                         ) else AssistChipDefaults.assistChipColors(),
@@ -98,7 +100,7 @@ fun ChordCard(chords: List<ChordSegment>?, positionMs: Long, onSeek: (Long) -> U
                 }
             }
             Text(
-                "※分離したギターの音から自動推定しています。押さえ方は代表的なフォームの一例です。",
+                "※分離したギターの音から構成音を推定し、押さえ方は構成音から自動で探しています（一例）。赤丸はルート音。",
                 style = MaterialTheme.typography.bodySmall,
             )
         }
@@ -107,11 +109,10 @@ fun ChordCard(chords: List<ChordSegment>?, positionMs: Long, onSeek: (Long) -> U
 
 /** 押さえ方の図（縦: 弦 6→1 を左→右、横線: フレット） */
 @Composable
-fun ChordDiagram(chord: Chord, modifier: Modifier = Modifier) {
-    val v = GuitarVoicings.voicing(chord)
+fun ChordDiagram(notes: List<Int>, rootPc: Int, modifier: Modifier = Modifier) {
+    val v = remember(notes) { GuitarVoicings.forNotes(notes.toSet(), notes.first()) } ?: return
     val fg = MaterialTheme.colorScheme.onSurface
     val accent = MaterialTheme.colorScheme.primary
-    val rootPc = chord.root
     Canvas(modifier) {
         val frets = 5
         val top = size.height * 0.16f
