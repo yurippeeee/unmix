@@ -1,0 +1,110 @@
+package app.unmix.tune
+
+import android.content.Context
+import android.net.Uri
+import app.unmix.audio.AudioDecoder
+import app.unmix.audio.RawStereoReader
+import app.unmix.audio.WavWriter
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+/** ピッチ補正のファイル操作（filesDir/tune に置く） */
+class TuneEngine(context: Context) {
+    private val ctx = context.applicationContext
+    val dir = File(ctx.filesDir, "tune").apply { mkdirs() }
+    val sourceWav = File(dir, "source.wav")
+    val tunedWav = File(dir, "tuned.wav")
+    private val f0File = File(dir, "f0.bin")
+    private val nameFile = File(dir, "name.txt")
+
+    val sourceName: String? get() = nameFile.takeIf { it.exists() }?.readText()
+
+    /** 分離結果のボーカル（WAV）を補正元にする */
+    fun useWav(wav: File, name: String) {
+        clear()
+        wav.copyTo(sourceWav, overwrite = true)
+        nameFile.writeText(name)
+    }
+
+    /** 端末の音声ファイルを補正元にする */
+    fun useUri(uri: Uri, name: String, onProgress: (Float) -> Unit) {
+        clear()
+        val raw = File(ctx.cacheDir, "tune_input.f32")
+        try {
+            AudioDecoder.decodeToRawFile(ctx, uri, raw, { false }, onProgress)
+            RawStereoReader(raw).use { reader ->
+                WavWriter(sourceWav).use { w ->
+                    val n = 1 shl 16
+                    val l = FloatArray(n)
+                    val r = FloatArray(n)
+                    var pos = 0L
+                    while (pos < reader.frames) {
+                        reader.read(pos, l, r)
+                        w.write(l, r, minOf(n.toLong(), reader.frames - pos).toInt())
+                        pos += n
+                    }
+                }
+            }
+            nameFile.writeText(name)
+        } finally {
+            raw.delete()
+        }
+    }
+
+    private fun clear() {
+        listOf(sourceWav, tunedWav, f0File, nameFile).forEach { it.delete() }
+    }
+
+    /** 音程を解析（結果はキャッシュ） */
+    fun analyze(onProgress: (Float) -> Unit): FloatArray {
+        loadF0()?.let { return it }
+        val ds = PitchDetector.Downsampler()
+        val frames = readSamples { buf, n -> for (i in 0 until n) ds.push((buf[2 * i] + buf[2 * i + 1]) / 65536f) }
+        val f0 = PitchDetector.detect(ds.result(), frames, onProgress)
+        DataOutputStream(f0File.outputStream().buffered()).use { o ->
+            o.writeInt(f0.size); f0.forEach { o.writeFloat(it) }
+        }
+        return f0
+    }
+
+    fun loadF0(): FloatArray? = f0File.takeIf { it.exists() && sourceWav.exists() }?.let { f ->
+        DataInputStream(f.inputStream().buffered()).use { i -> FloatArray(i.readInt()) { i.readFloat() } }
+    }
+
+    /** 補正して tuned.wav を作る */
+    fun render(f0: FloatArray, params: TuneParams, onProgress: (Float) -> Unit) {
+        val frames = ((sourceWav.length() - WavWriter.HEADER_SIZE) / 4).toInt()
+        val input = ShortArray(frames * 2)
+        var k = 0
+        readSamples { buf, n -> System.arraycopy(buf, 0, input, k, n * 2); k += n * 2 }
+        val ratio = PitchCorrector.ratios(f0, params)
+        val tmp = File(dir, "tuned.tmp")
+        WavWriter(tmp).use { w -> Psola.process(input, f0, ratio, { l, r, c -> w.write(l, r, c) }, onProgress) }
+        tmp.renameTo(tunedWav)
+    }
+
+    /** source.wav を先頭から順に読む。@return 総フレーム数 */
+    private fun readSamples(block: (ShortArray, Int) -> Unit): Long {
+        RandomAccessFile(sourceWav, "r").use { raf ->
+            val frames = (raf.length() - WavWriter.HEADER_SIZE) / 4
+            val n = 1 shl 16
+            val bb = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val buf = ShortArray(n * 2)
+            var pos = 0L
+            while (pos < frames) {
+                val c = minOf(n.toLong(), frames - pos).toInt()
+                bb.clear(); bb.limit(c * 4)
+                raf.channel.read(bb, WavWriter.HEADER_SIZE + pos * 4)
+                bb.flip()
+                bb.asShortBuffer().get(buf, 0, c * 2)
+                block(buf, c)
+                pos += c
+            }
+            return frames
+        }
+    }
+}

@@ -1,0 +1,290 @@
+package app.unmix.tune
+
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
+
+const val SAMPLE_RATE = 44100
+
+/** 解析フレームの間隔（10ms） */
+const val HOP = 441
+
+/** 歌声の音程（基本周波数）を YIN 法で求める。 */
+object PitchDetector {
+    private const val DS = 4                       // 11025Hz に間引いて計算
+    private const val DS_RATE = SAMPLE_RATE / DS
+    private const val WINDOW = 512
+    private const val MIN_LAG = DS_RATE / 1000     // 1000Hz
+    private const val MAX_LAG = DS_RATE / 65       // 65Hz
+    private const val THRESHOLD = 0.12f
+
+    /** 44.1kHz モノラル → 11025Hz（簡易ローパス＋間引き）。曲全体を持つとメモリを食うので段階的に作れるようにする */
+    class Downsampler {
+        private val out = FloatArrayBuilder()
+        private var acc = 0f
+        private var n = 0
+        fun push(x: Float) {
+            acc += x; n++
+            if (n == DS) { out.add(acc / DS); acc = 0f; n = 0 }
+        }
+        fun result(): FloatArray = out.toArray()
+    }
+
+    /** @return フレームごとの基本周波数（Hz）。0 は無声（息・子音・無音） */
+    fun detect(ds: FloatArray, totalFrames: Long, onProgress: (Float) -> Unit = {}): FloatArray {
+        val nFrames = (totalFrames / HOP + 1).toInt()
+        val f0 = FloatArray(nFrames)
+        val rms = FloatArray(nFrames)
+        val d = FloatArray(MAX_LAG + 2)
+        val span = WINDOW + MAX_LAG
+        for (i in 0 until nFrames) {
+            val center = (i.toLong() * HOP / DS).toInt()
+            val start = center - span / 2
+            if (start < 0 || start + span > ds.size) continue
+            var e = 0f
+            for (j in 0 until WINDOW) e += ds[start + j] * ds[start + j]
+            rms[i] = sqrt(e / WINDOW)
+            // 差分関数
+            for (tau in 1..MAX_LAG) {
+                var s = 0f
+                for (j in 0 until WINDOW) {
+                    val diff = ds[start + j] - ds[start + j + tau]
+                    s += diff * diff
+                }
+                d[tau] = s
+            }
+            // 累積平均正規化
+            var sum = 0f
+            var found = -1
+            var bestTau = -1
+            var bestVal = Float.MAX_VALUE
+            for (tau in 1..MAX_LAG) {
+                sum += d[tau]
+                d[tau] = if (sum > 0) d[tau] * tau / sum else 1f
+                if (tau >= MIN_LAG && d[tau] < bestVal) { bestVal = d[tau]; bestTau = tau }
+            }
+            var tau = MIN_LAG
+            while (tau <= MAX_LAG) {
+                if (d[tau] < THRESHOLD) {
+                    while (tau + 1 <= MAX_LAG && d[tau + 1] < d[tau]) tau++
+                    found = tau
+                    break
+                }
+                tau++
+            }
+            if (found < 0) {
+                if (bestVal < 0.2f) found = bestTau else continue
+            }
+            // 放物線補間
+            val t = found
+            val refined = if (t in 2 until MAX_LAG) {
+                val a = d[t - 1]; val b = d[t]; val c = d[t + 1]
+                val den = a - 2 * b + c
+                if (abs(den) > 1e-9f) t + 0.5f * (a - c) / den else t.toFloat()
+            } else t.toFloat()
+            f0[i] = DS_RATE / refined
+            if (i % 500 == 0) onProgress(i.toFloat() / nFrames)
+        }
+        // 小さすぎる音は無声扱い
+        val loud = rms.filter { it > 0 }.sorted()
+        if (loud.isNotEmpty()) {
+            val ref = loud[(loud.size * 0.95).toInt().coerceAtMost(loud.size - 1)]
+            for (i in f0.indices) if (rms[i] < ref * 0.03f) f0[i] = 0f
+        }
+        return cleanup(f0)
+    }
+
+    /** オクターブ誤りや短い途切れを取り除く */
+    private fun cleanup(f0: FloatArray): FloatArray {
+        val out = f0.copyOf()
+        // メディアンフィルタ（有声部分のみ）
+        for (i in f0.indices) {
+            if (f0[i] <= 0) continue
+            val w = (maxOf(0, i - 2)..minOf(f0.size - 1, i + 2)).map { f0[it] }.filter { it > 0 }.sorted()
+            out[i] = w[w.size / 2]
+        }
+        // 50ms 未満の有声区間は無声に
+        var i = 0
+        while (i < out.size) {
+            if (out[i] > 0) {
+                var j = i
+                while (j < out.size && out[j] > 0) j++
+                if (j - i < 5) for (k in i until j) out[k] = 0f
+                i = j
+            } else i++
+        }
+        return out
+    }
+}
+
+enum class Scale(val label: String, val intervals: IntArray) {
+    MAJOR("メジャー", intArrayOf(0, 2, 4, 5, 7, 9, 11)),
+    MINOR("マイナー", intArrayOf(0, 2, 3, 5, 7, 8, 10)),
+    CHROMATIC("全半音", IntArray(12) { it }),
+}
+
+/**
+ * @param strength 0〜1（どれだけ目標の音に寄せるか）
+ * @param speedMs 0 で瞬時（ケロケロ）、大きいほどゆっくり自然に寄せる。ビブラートは残る
+ */
+data class TuneParams(val keyRoot: Int, val scale: Scale, val strength: Float, val speedMs: Float)
+
+object PitchCorrector {
+    fun hzToMidi(hz: Float) = 69f + 12f * (ln(hz / 440f) / ln(2f))
+    fun midiToHz(m: Float) = 440f * 2f.pow((m - 69f) / 12f)
+
+    /** 音階の中で m に一番近い音（MIDI番号） */
+    fun nearestScaleNote(m: Float, root: Int, scale: Scale): Int {
+        val base = m.roundToInt()
+        return (base - 2..base + 2)
+            .filter { Math.floorMod(it - root, 12) in scale.intervals }
+            .minBy { abs(it - m) }
+    }
+
+    /** フレームごとのピッチ変更比率（1 = そのまま）を求める */
+    fun ratios(f0: FloatArray, p: TuneParams): FloatArray {
+        val shift = FloatArray(f0.size)
+        var i = 0
+        while (i < f0.size) {
+            if (f0[i] <= 0) { i++; continue }
+            var j = i
+            while (j < f0.size && f0[j] > 0) j++
+            // 有声区間 [i, j)
+            var prevTarget = Int.MIN_VALUE
+            for (k in i until j) {
+                val m = hzToMidi(f0[k])
+                // ヒステリシス: 今の目標から大きく外れない限り目標を変えない（ビブラートで揺れないように）
+                val target = if (prevTarget != Int.MIN_VALUE && abs(m - prevTarget) < 0.65f &&
+                    Math.floorMod(prevTarget - p.keyRoot, 12) in p.scale.intervals
+                ) prevTarget else nearestScaleNote(m, p.keyRoot, p.scale)
+                prevTarget = target
+                shift[k] = target - m
+            }
+            smooth(shift, i, j, p.speedMs)
+            i = j
+        }
+        return FloatArray(f0.size) { if (f0[it] > 0) 2f.pow(p.strength * shift[it] / 12f) else 1f }
+    }
+
+    /** 往復の一次ローパス（位相ずれなし）。速い揺れ（ビブラート）は通さず、ずれの平均だけを補正する */
+    private fun smooth(x: FloatArray, from: Int, to: Int, tauMs: Float) {
+        if (tauMs <= 1f || to - from < 2) return
+        val a = exp(-(HOP * 1000f / SAMPLE_RATE) / tauMs)
+        for (k in from + 1 until to) x[k] = a * x[k - 1] + (1 - a) * x[k]
+        for (k in to - 2 downTo from) x[k] = a * x[k + 1] + (1 - a) * x[k]
+    }
+}
+
+/**
+ * TD-PSOLA による音程変更。声の周期ごとに切り出した波形を、間隔を変えて並べ直す。
+ * 声色（フォルマント）が保たれ、長さも変わらない。
+ * input はインターリーブのステレオ16bit。出力はブロックごとに sink へ渡す。
+ */
+object Psola {
+    private const val UNVOICED_PERIOD = 220
+    private const val BLOCK = 1 shl 16
+    private const val MAX_PERIOD = 1024
+
+    fun process(
+        input: ShortArray,
+        f0: FloatArray,
+        ratio: FloatArray,
+        sink: (l: FloatArray, r: FloatArray, count: Int) -> Unit,
+        onProgress: (Float) -> Unit = {},
+    ) {
+        val frames = input.size / 2
+        // 分析マーク（位置と周期）
+        val posList = ArrayList<Double>()
+        val perList = ArrayList<Double>()
+        var t = 0.0
+        while (t < frames) {
+            val fr = (t / HOP).toInt().coerceAtMost(f0.size - 1)
+            val per = (if (f0[fr] > 0) SAMPLE_RATE / f0[fr].toDouble() else UNVOICED_PERIOD.toDouble())
+                .coerceIn(16.0, MAX_PERIOD - 1.0)
+            posList += t; perList += per
+            t += per
+        }
+        val mPos = posList.toDoubleArray()
+        val mPer = perList.toDoubleArray()
+
+        val cap = BLOCK + 2 * MAX_PERIOD + 4
+        val accL = FloatArray(cap)
+        val accR = FloatArray(cap)
+        val wsum = FloatArray(cap)
+        var base = 0          // acc[0] に対応する出力サンプル位置
+        var written = 0
+        val window = HashMap<Int, FloatArray>()
+
+        fun flush(upTo: Int) {
+            val n = minOf(upTo, frames) - base
+            if (n <= 0) return
+            for (k in 0 until n) {
+                val w = wsum[k]
+                if (w > 0.3f) { accL[k] /= w; accR[k] /= w }
+            }
+            sink(accL, accR, n)
+            written += n
+            System.arraycopy(accL, n, accL, 0, cap - n); accL.fill(0f, cap - n, cap)
+            System.arraycopy(accR, n, accR, 0, cap - n); accR.fill(0f, cap - n, cap)
+            System.arraycopy(wsum, n, wsum, 0, cap - n); wsum.fill(0f, cap - n, cap)
+            base += n
+        }
+
+        var ts = 0.0
+        var mi = 0
+        var lastReport = 0
+        while (ts < frames) {
+            val tsi = ts.roundToInt()
+            // ts に一番近い分析マーク
+            while (mi + 1 < mPos.size && abs(mPos[mi + 1] - ts) <= abs(mPos[mi] - ts)) mi++
+            // 分析マークとの端数のずれも含めて、ts の位置に対応する元の波形を取る
+            val ta = mPos[mi].roundToInt() + (tsi - ts.roundToInt())
+            val perExact = mPer[mi]
+            val per = perExact.roundToInt()
+            val fr = (tsi / HOP).coerceAtMost(ratio.size - 1)
+            val voiced = f0[fr] > 0
+            val r = if (voiced) ratio[fr] else 1f
+            val win = window.getOrPut(per) { FloatArray(2 * per + 1) { (0.5 - 0.5 * cos(2 * PI * it / (2 * per))).toFloat() } }
+
+            if (tsi + per - base >= cap) flush(tsi - MAX_PERIOD)
+            for (k in -per..per) {
+                val o = tsi + k - base
+                val src = ta + k
+                if (o < 0 || o >= cap || src < 0 || src >= frames) continue
+                val w = win[k + per]
+                accL[o] += input[2 * src] / 32768f * w
+                accR[o] += input[2 * src + 1] / 32768f * w
+                wsum[o] += w
+            }
+            ts += perExact / r
+            if (tsi - lastReport > SAMPLE_RATE * 5) { lastReport = tsi; onProgress(tsi.toFloat() / frames) }
+        }
+        flush(frames)
+        // 末尾が足りなければ無音で埋めて長さを合わせる
+        while (written < frames) {
+            val n = minOf(BLOCK, frames - written)
+            sink(FloatArray(n), FloatArray(n), n)
+            written += n
+        }
+        onProgress(1f)
+    }
+}
+
+class FloatArrayBuilder {
+    private var a = FloatArray(1 shl 16)
+    private var n = 0
+    fun add(x: Float) { if (n == a.size) a = a.copyOf(a.size * 2); a[n++] = x }
+    fun toArray() = a.copyOf(n)
+}
+
+class IntArrayBuilder {
+    private var a = IntArray(1 shl 12)
+    private var n = 0
+    fun add(x: Int) { if (n == a.size) a = a.copyOf(a.size * 2); a[n++] = x }
+    fun toArray() = a.copyOf(n)
+}

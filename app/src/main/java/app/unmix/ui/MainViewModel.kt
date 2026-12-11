@@ -171,6 +171,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         updatePosition()
     }
 
+    fun pause() {
+        player?.takeIf { it.isPlaying }?.let { togglePlay() }
+    }
+
     fun seekTo(ms: Long) {
         player?.seekTo(ms * AudioDecoder.TARGET_RATE / 1000)
         updatePosition()

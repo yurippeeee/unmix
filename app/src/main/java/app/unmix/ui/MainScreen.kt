@@ -41,10 +41,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.unmix.separation.Stem
+import app.unmix.tune.TuneContent
+import app.unmix.tune.TuneViewModel
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(vm: MainViewModel, requestNotificationPermission: () -> Unit) {
+fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, requestNotificationPermission: () -> Unit) {
+    var tab by rememberSaveable { mutableIntStateOf(0) }
     val state by vm.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
@@ -60,7 +67,15 @@ fun MainScreen(vm: MainViewModel, requestNotificationPermission: () -> Unit) {
     }
 
     Scaffold(
-        topBar = { TopAppBar(title = { Text("Unmix 音源分離") }) },
+        topBar = {
+            Column {
+                TopAppBar(title = { Text("Unmix") })
+                TabRow(selectedTabIndex = tab) {
+                    Tab(selected = tab == 0, onClick = { tab = 0; tuneVm.pause() }, text = { Text("音源分離") })
+                    Tab(selected = tab == 1, onClick = { tab = 1; vm.pause() }, text = { Text("ピッチ補正") })
+                }
+            }
+        },
         snackbarHost = { SnackbarHost(snackbar) },
     ) { padding ->
         Column(
@@ -71,6 +86,10 @@ fun MainScreen(vm: MainViewModel, requestNotificationPermission: () -> Unit) {
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (tab == 1) {
+                TuneContent(tuneVm, snackbar)
+                return@Column
+            }
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text("1. 音声ファイルを選択", style = MaterialTheme.typography.titleMedium)
