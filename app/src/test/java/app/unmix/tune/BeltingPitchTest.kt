@@ -68,4 +68,20 @@ class BeltingPitchTest {
         assertTrue(voiced.size > 70)
         assertTrue("off-note frames $off", off == 0)
     }
+
+    /** 歌い出しで1オクターブ上にずれた短い区間は直し、前後から自然につながる高音はそのまま */
+    @Test
+    fun fixesIsolatedOctaveRuns() {
+        val hz = { m: Float -> PitchCorrector.midiToHz(m) }
+        val f0 = FloatArray(700)
+        for (k in 0 until 200) f0[k] = hz(65f)            // F4
+        for (k in 215 until 275) f0[k] = hz(77f)          // 無音後に F5（誤り: 本当は F4）
+        for (k in 290 until 450) f0[k] = hz(63f)          // Eb4
+        for (k in 450 until 520) f0[k] = hz(63f + (k - 450) * 0.13f) // Eb4 → C5 にずり上げ（本物）
+        for (k in 520 until 600) f0[k] = hz(72f)          // C5（本物の最高音）
+        val out = PitchDetector.fixOctaveRuns(f0)
+        assertTrue("isolated F5 fixed", abs(PitchCorrector.hzToMidi(out[240]) - 65f) < 0.01f)
+        assertTrue("real C5 kept", abs(PitchCorrector.hzToMidi(out[560]) - 72f) < 0.01f)
+        assertTrue("F4 kept", abs(PitchCorrector.hzToMidi(out[100]) - 65f) < 0.01f)
+    }
 }

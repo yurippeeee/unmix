@@ -215,7 +215,38 @@ object PitchDetector {
             s = back[i][s]
         }
         onProgress(1f)
-        return cleanup(f0)
+        return fixOctaveRuns(cleanup(f0))
+    }
+
+    /**
+     * 歌い出しの瞬間や無音をはさんだ直後は、つながりが切れて1オクターブずれた高さを拾うことがある。
+     * 短い区間（1秒以下）が前後1.5秒の歌の高さから9半音以上浮いていて、1オクターブずらすとなじむなら直す。
+     */
+    internal fun fixOctaveRuns(f0: FloatArray): FloatArray {
+        val out = f0.copyOf()
+        val midi = FloatArray(f0.size) { if (f0[it] > 0) PitchCorrector.hzToMidi(f0[it]) else Float.NaN }
+        var i = 0
+        while (i < f0.size) {
+            if (f0[i] <= 0) { i++; continue }
+            var j = i
+            while (j < f0.size && f0[j] > 0) j++
+            if (j - i <= 100) {
+                val ctx = ((maxOf(0, i - 150) until i) + (j until minOf(f0.size, j + 150)))
+                    .map { midi[it] }.filter { !it.isNaN() }.sorted()
+                if (ctx.size >= 20) {
+                    val cm = ctx[ctx.size / 2]
+                    val rm = (i until j).map { midi[it] }.sorted()[(j - i) / 2]
+                    val factor = when {
+                        rm - cm >= 9f && abs(rm - 12f - cm) < abs(rm - cm) -> 0.5f
+                        cm - rm >= 9f && abs(rm + 12f - cm) < abs(rm - cm) && rm + 12f < PitchCorrector.hzToMidi(1000f) -> 2f
+                        else -> 1f
+                    }
+                    if (factor != 1f) for (k in i until j) out[k] = f0[k] * factor
+                }
+            }
+            i = j
+        }
+        return out
     }
 
     /**
