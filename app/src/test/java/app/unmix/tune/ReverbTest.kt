@@ -71,4 +71,24 @@ class ReverbTest {
         println("peak=$peak")
         assertTrue(l.all { it.isFinite() } && peak < 4f)
     }
+
+    /** ライブ: 歌っている間は響きが下がり、止めた後の余韻はダッキングなしと同程度に残る */
+    @Test
+    fun liveDucksWhileSinging() {
+        fun wet(duck: Float): FloatArray {
+            val n = 3 * SAMPLE_RATE
+            val l = FloatArray(n) { i -> if (i < SAMPLE_RATE) (kotlin.math.sin(2 * Math.PI * 330 * i / SAMPLE_RATE) * 0.3).toFloat() else 0f }
+            val dry = l.copyOf()
+            val r = l.copyOf()
+            Reverb(ReverbParams(ReverbPreset.LIVE, mix = 1f), duck = duck).process(l, r, n)
+            return FloatArray(n) { l[it] - dry[it] }
+        }
+        val ducked = wet(ReverbPreset.LIVE.duck)
+        val plain = wet(0f)
+        val during = rms(ducked, 0.5f, 1f) / rms(plain, 0.5f, 1f)
+        val after = rms(ducked, 1.6f, 2f) / rms(plain, 1.6f, 2f)
+        println("live duck: during=$during after=$after")
+        assertTrue("ducked while singing", during < 0.6f)
+        assertTrue("tail blooms after", after > 0.7f)
+    }
 }
