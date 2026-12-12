@@ -49,45 +49,7 @@ object PitchDetector {
             var e = 0f
             for (j in 0 until WINDOW) e += ds[start + j] * ds[start + j]
             rms[i] = sqrt(e / WINDOW)
-            // 差分関数
-            for (tau in 1..MAX_LAG) {
-                var s = 0f
-                for (j in 0 until WINDOW) {
-                    val diff = ds[start + j] - ds[start + j + tau]
-                    s += diff * diff
-                }
-                d[tau] = s
-            }
-            // 累積平均正規化
-            var sum = 0f
-            var found = -1
-            var bestTau = -1
-            var bestVal = Float.MAX_VALUE
-            for (tau in 1..MAX_LAG) {
-                sum += d[tau]
-                d[tau] = if (sum > 0) d[tau] * tau / sum else 1f
-                if (tau >= MIN_LAG && d[tau] < bestVal) { bestVal = d[tau]; bestTau = tau }
-            }
-            var tau = MIN_LAG
-            while (tau <= MAX_LAG) {
-                if (d[tau] < THRESHOLD) {
-                    while (tau + 1 <= MAX_LAG && d[tau + 1] < d[tau]) tau++
-                    found = tau
-                    break
-                }
-                tau++
-            }
-            if (found < 0) {
-                if (bestVal < 0.2f) found = bestTau else continue
-            }
-            // 放物線補間
-            val t = found
-            val refined = if (t in 2 until MAX_LAG) {
-                val a = d[t - 1]; val b = d[t]; val c = d[t + 1]
-                val den = a - 2 * b + c
-                if (abs(den) > 1e-9f) t + 0.5f * (a - c) / den else t.toFloat()
-            } else t.toFloat()
-            f0[i] = DS_RATE / refined
+            f0[i] = yin(ds, start, d)
             if (i % 500 == 0) onProgress(i.toFloat() / nFrames)
         }
         // 小さすぎる音は無声扱い
@@ -97,6 +59,89 @@ object PitchDetector {
             for (i in f0.indices) if (rms[i] < ref * 0.03f) f0[i] = 0f
         }
         return cleanup(f0)
+    }
+
+    /** ds[start ..< start + WINDOW + MAX_LAG] の基本周波数（Hz）。周期が見つからなければ 0 */
+    fun yin(ds: FloatArray, start: Int, d: FloatArray = FloatArray(MAX_LAG + 2)): Float {
+        // 差分関数
+        for (tau in 1..MAX_LAG) {
+            var s = 0f
+            for (j in 0 until WINDOW) {
+                val diff = ds[start + j] - ds[start + j + tau]
+                s += diff * diff
+            }
+            d[tau] = s
+        }
+        // 累積平均正規化
+        var sum = 0f
+        var found = -1
+        var bestTau = -1
+        var bestVal = Float.MAX_VALUE
+        for (tau in 1..MAX_LAG) {
+            sum += d[tau]
+            d[tau] = if (sum > 0) d[tau] * tau / sum else 1f
+            if (tau >= MIN_LAG && d[tau] < bestVal) { bestVal = d[tau]; bestTau = tau }
+        }
+        var tau = MIN_LAG
+        while (tau <= MAX_LAG) {
+            if (d[tau] < THRESHOLD) {
+                while (tau + 1 <= MAX_LAG && d[tau + 1] < d[tau]) tau++
+                found = tau
+                break
+            }
+            tau++
+        }
+        if (found < 0) {
+            if (bestVal < 0.2f) found = bestTau else return 0f
+        }
+        // 放物線補間
+        val t = found
+        val refined = if (t in 2 until MAX_LAG) {
+            val a = d[t - 1]; val b = d[t]; val c = d[t + 1]
+            val den = a - 2 * b + c
+            if (abs(den) > 1e-9f) t + 0.5f * (a - c) / den else t.toFloat()
+        } else t.toFloat()
+        return DS_RATE / refined
+    }
+
+    /**
+     * マイク入力用のリアルタイム版。44.1kHz のサンプルを少しずつ入れると、
+     * 10ms ごとに音程（Hz、無声なら 0）と音量を返す。
+     */
+    class Live(private val gate: Float = 0.01f) {
+        private val span = WINDOW + MAX_LAG
+        private val ring = FloatArray(span)
+        private val lin = FloatArray(span)
+        private val d = FloatArray(MAX_LAG + 2)
+        private var acc = 0f
+        private var n = 0
+        private var sinceHop = 0
+        private var filled = 0
+        private var w = 0
+        private val recent = FloatArray(3)
+        private var ri = 0
+
+        /** @param onFrame (hz, rms) が 10ms ごとに呼ばれる */
+        fun push(x: Float, onFrame: (Float, Float) -> Unit) {
+            acc += x; n++
+            if (n < DS) return
+            ring[w] = acc / DS; acc = 0f; n = 0
+            w = (w + 1) % span
+            if (filled < span) filled++
+            sinceHop += DS
+            if (sinceHop < HOP || filled < span) return
+            sinceHop -= HOP
+            for (i in 0 until span) lin[i] = ring[(w + i) % span]
+            var e = 0f
+            for (i in span - WINDOW until span) e += lin[i] * lin[i]
+            val rms = sqrt(e / WINDOW)
+            val hz = if (rms < gate) 0f else yin(lin, 0, d)
+            // 直近3つの中央値でちらつきを抑える
+            recent[ri] = hz; ri = (ri + 1) % 3
+            val sorted = recent.sorted()
+            val out = if (hz == 0f) 0f else sorted.filter { it > 0 }.let { if (it.isEmpty()) hz else it[it.size / 2] }
+            onFrame(out, rms)
+        }
     }
 
     /** オクターブ誤りや短い途切れを取り除く */
@@ -287,4 +332,28 @@ class IntArrayBuilder {
     private var n = 0
     fun add(x: Int) { if (n == a.size) a = a.copyOf(a.size * 2); a[n++] = x }
     fun toArray() = a.copyOf(n)
+}
+
+/** いま出している音が、どの音から何セントずれているか・キーに入っているか */
+data class NoteCheck(
+    val midi: Float,          // 実際の音程（MIDI番号、小数あり）
+    val nearest: Int,         // 一番近い音（半音単位）
+    val cents: Float,         // nearest からのずれ（-50〜+50）
+    val inKey: Boolean,       // nearest がキーの音か
+    val nearestInKey: Int,    // キーの音で一番近い音
+) {
+    companion object {
+        fun of(hz: Float, keyRoot: Int, scale: Scale): NoteCheck {
+            val m = PitchCorrector.hzToMidi(hz)
+            val n = m.roundToInt()
+            return NoteCheck(
+                midi = m, nearest = n, cents = (m - n) * 100f,
+                inKey = Math.floorMod(n - keyRoot, 12) in scale.intervals,
+                nearestInKey = PitchCorrector.nearestScaleNote(m, keyRoot, scale),
+            )
+        }
+
+        private val NAMES = arrayOf("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
+        fun name(midi: Int) = NAMES[Math.floorMod(midi, 12)] + (Math.floorDiv(midi, 12) - 1)
+    }
 }

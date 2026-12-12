@@ -46,6 +46,13 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.unmix.chords.NOTE_NAMES
 import kotlin.math.ceil
@@ -64,6 +71,21 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::useFile) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { it?.let(vm::saveTo) }
     val busy = s.busy != null
+    val ctx = LocalContext.current
+    var pendingRecord by remember { mutableStateOf<Boolean?>(null) }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val rec = pendingRecord
+        pendingRecord = null
+        if (granted && rec != null) vm.startLive(rec) else if (!granted) vm.showMessage("マイクの許可が必要です")
+    }
+    val withMic: (Boolean) -> Unit = { record ->
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            vm.startLive(record)
+        } else {
+            pendingRecord = record
+            micPermission.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     // 1. 歌声
     Card(Modifier.fillMaxWidth()) {
@@ -76,8 +98,14 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                     Text("分離したボーカル")
                 }
             }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { withMic(true) }, enabled = !busy && s.live == null) { Text("● 録音する") }
+                OutlinedButton(onClick = { withMic(false) }, enabled = !busy && s.live == null) { Text("音程チェックだけ") }
+            }
         }
     }
+
+    s.live?.let { LiveCard(it, s.params, vm) }
 
     if (busy) {
         Card(Modifier.fillMaxWidth()) {
@@ -97,27 +125,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("2. 補正とエフェクトの設定", style = MaterialTheme.typography.titleMedium)
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("キー")
-                var open by remember { mutableStateOf(false) }
-                Box {
-                    OutlinedButton(onClick = { open = true }) { Text(NOTE_NAMES[s.params.keyRoot]) }
-                    DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
-                        NOTE_NAMES.forEachIndexed { i, n ->
-                            DropdownMenuItem(text = { Text(n) }, onClick = {
-                                vm.setParams(s.params.copy(keyRoot = i)); open = false
-                            })
-                        }
-                    }
-                }
-                for (sc in Scale.entries) {
-                    FilterChip(
-                        selected = s.params.scale == sc,
-                        onClick = { vm.setParams(s.params.copy(scale = sc)) },
-                        label = { Text(sc.label) },
-                    )
-                }
-            }
+            KeySelector(s.params) { vm.setParams(it) }
             Text("補正の強さ: ${(s.params.strength * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium)
             Slider(value = s.params.strength, onValueChange = { vm.setParams(s.params.copy(strength = it)) })
 
@@ -202,6 +210,147 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
             }
         }
     }
+}
+
+@Composable
+private fun KeySelector(params: TuneParams, onChange: (TuneParams) -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("キー")
+        var open by remember { mutableStateOf(false) }
+        Box {
+            OutlinedButton(onClick = { open = true }) { Text(NOTE_NAMES[params.keyRoot]) }
+            DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                NOTE_NAMES.forEachIndexed { i, n ->
+                    DropdownMenuItem(text = { Text(n) }, onClick = { onChange(params.copy(keyRoot = i)); open = false })
+                }
+            }
+        }
+        for (sc in Scale.entries) {
+            FilterChip(selected = params.scale == sc, onClick = { onChange(params.copy(scale = sc)) }, label = { Text(sc.label) })
+        }
+    }
+}
+
+/** 録音中・音程チェック中の表示 */
+@Composable
+private fun LiveCard(live: LiveUi, params: TuneParams, vm: TuneViewModel) {
+    val good = Color(0xFF2E7D32)
+    val warn = Color(0xFFF9A825)
+    val bad = MaterialTheme.colorScheme.error
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (live.recording) "● 録音中 ${formatSec(live.elapsedMs)}" else "音程チェック中",
+                    Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                    color = if (live.recording) bad else MaterialTheme.colorScheme.onSurface,
+                )
+                Button(onClick = vm::stopLive) { Text(if (live.recording) "■ 停止" else "終了") }
+            }
+            KeySelector(params) { vm.setParams(it) }
+
+            val check = if (live.hz > 0) NoteCheck.of(live.hz, params.keyRoot, params.scale) else null
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Text(
+                    check?.let { NoteCheck.name(it.nearest) } ?: "−",
+                    fontSize = 48.sp, fontWeight = FontWeight.Bold,
+                    color = when {
+                        check == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                        !check.inKey -> bad
+                        kotlin.math.abs(check.cents) <= 15 -> good
+                        else -> warn
+                    },
+                )
+                Column {
+                    if (check != null) {
+                        val c = check.cents.toInt()
+                        Text(
+                            when {
+                                kotlin.math.abs(c) <= 15 -> "ぴったり（${if (c >= 0) "+" else ""}${c}セント）"
+                                c > 0 -> "高め +${c}セント"
+                                else -> "低め ${c}セント"
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                        )
+                        Text(
+                            if (check.inKey) "キーの音 ✓"
+                            else "キー外の音（近いキーの音: ${NoteCheck.name(check.nearestInKey)}）",
+                            color = if (check.inKey) good else bad,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    } else {
+                        Text("声を出すと表示されます", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            }
+            CentsMeter(check?.cents, check?.inKey ?: true, Modifier.fillMaxWidth().height(36.dp))
+            LiveGraph(live.history, params, Modifier.fillMaxWidth().height(180.dp))
+            Text("直近5秒の音程（右端が今）。横線はキーの音", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun CentsMeter(cents: Float?, inKey: Boolean, modifier: Modifier) {
+    val line = MaterialTheme.colorScheme.outline
+    val zone = Color(0x332E7D32)
+    val needle = if (!inKey) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        fun x(c: Float) = w / 2 + c / 50f * (w / 2 - 8.dp.toPx())
+        drawRect(zone, Offset(x(-15f), 0f), androidx.compose.ui.geometry.Size(x(15f) - x(-15f), h))
+        drawLine(line, Offset(0f, h / 2), Offset(w, h / 2), 1.dp.toPx())
+        for (c in listOf(-50, -25, 0, 25, 50)) drawLine(line, Offset(x(c.toFloat()), h * 0.25f), Offset(x(c.toFloat()), h * 0.75f), 1.dp.toPx())
+        if (cents != null) drawLine(needle, Offset(x(cents.coerceIn(-50f, 50f)), 0f), Offset(x(cents.coerceIn(-50f, 50f)), h), 4.dp.toPx())
+    }
+}
+
+@Composable
+private fun LiveGraph(history: FloatArray, p: TuneParams, modifier: Modifier) {
+    val grid = MaterialTheme.colorScheme.outlineVariant
+    val scaleLine = MaterialTheme.colorScheme.outline
+    val curve = MaterialTheme.colorScheme.primary
+    val textColor = MaterialTheme.colorScheme.onSurface
+    Canvas(modifier) {
+        val voiced = history.filter { it > 0 }.map { PitchCorrector.hzToMidi(it) }
+        val recent = history.takeLast(100).filter { it > 0 }.map { PitchCorrector.hzToMidi(it) }
+        val mid = (recent.ifEmpty { voiced }).let { if (it.isEmpty()) 64f else (it.min() + it.max()) / 2 }
+        val range = 12f
+        val lo = mid - range / 2
+        val hi = mid + range / 2
+        fun y(m: Float) = size.height * (1f - (m - lo) / (hi - lo))
+        val paint = android.graphics.Paint().apply {
+            isAntiAlias = true
+            textSize = 11.dp.toPx()
+            color = android.graphics.Color.argb(
+                (textColor.alpha * 255).toInt(), (textColor.red * 255).toInt(),
+                (textColor.green * 255).toInt(), (textColor.blue * 255).toInt(),
+            )
+        }
+        for (m in ceil(lo).toInt()..floor(hi).toInt()) {
+            val inScale = Math.floorMod(m - p.keyRoot, 12) in p.scale.intervals
+            drawLine(if (inScale) scaleLine else grid, Offset(0f, y(m.toFloat())), Offset(size.width, y(m.toFloat())),
+                if (inScale) 1.2.dp.toPx() else 0.5.dp.toPx())
+            if (inScale) drawContext.canvas.nativeCanvas.drawText(NoteCheck.name(m), 4.dp.toPx(), y(m.toFloat()) - 2.dp.toPx(), paint)
+        }
+        val path = Path()
+        var drawing = false
+        for (i in history.indices) {
+            val v = history[i]
+            if (v <= 0f) { drawing = false; continue }
+            val px = size.width * i / (history.size - 1)
+            val py = y(PitchCorrector.hzToMidi(v))
+            if (drawing) path.lineTo(px, py) else path.moveTo(px, py)
+            drawing = true
+        }
+        drawPath(path, curve, style = Stroke(2.5.dp.toPx()))
+    }
+}
+
+private fun formatSec(ms: Long): String {
+    val s = ms / 1000
+    return "%d:%02d".format(s / 60, s % 60)
 }
 
 /** 再生位置の前後3秒の音程グラフ */

@@ -19,6 +19,9 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+/** 録音・音程チェック中の状態。history は直近5秒（10msごと）の音程 Hz */
+class LiveUi(val recording: Boolean, val elapsedMs: Long, val hz: Float, val history: FloatArray)
+
 data class TuneUiState(
     val sourceName: String? = null,
     val vocalsAvailable: Boolean = false,
@@ -36,6 +39,7 @@ data class TuneUiState(
     val positionMs: Long = 0,
     val durationMs: Long = 0,
     val message: String? = null,
+    val live: LiveUi? = null,
 )
 
 class TuneViewModel(app: Application) : AndroidViewModel(app) {
@@ -105,6 +109,48 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         val f0 = s.f0 ?: return
         _state.update { it.copy(ratios = PitchCorrector.ratios(f0, s.params)) }
     }
+
+    // ---- 録音・リアルタイム音程チェック ----
+
+    private var recorder: LiveRecorder? = null
+    private val recFile get() = File(getApplication<Application>().cacheDir, "recording.wav")
+
+    fun startLive(record: Boolean) {
+        if (recorder != null) return
+        pause()
+        val history = FloatArray(500)
+        var count = 0
+        var last = 0f
+        val r = LiveRecorder(if (record) recFile else null) { hz, _ ->
+            System.arraycopy(history, 1, history, 0, history.size - 1)
+            history[history.size - 1] = hz
+            last = hz
+            if (++count % 3 == 0) {
+                _state.update {
+                    it.copy(live = LiveUi(record, count * 10L, last, history.copyOf()))
+                }
+            }
+        }
+        runCatching { r.start() }.onSuccess {
+            recorder = r
+            _state.update { it.copy(live = LiveUi(record, 0, 0f, FloatArray(500))) }
+        }.onFailure { e -> showMessage(e.message ?: "マイクを開けませんでした") }
+    }
+
+    fun stopLive() {
+        val r = recorder ?: return
+        recorder = null
+        val wasRecording = _state.value.live?.recording == true
+        val frames = r.stop()
+        _state.update { it.copy(live = null) }
+        if (wasRecording) {
+            if (frames < SAMPLE_RATE / 2) { showMessage("録音が短すぎます"); return }
+            val name = "録音 " + java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date())
+            loadSource { engine.useWav(recFile, name) }
+        }
+    }
+
+    fun showMessage(msg: String) = _state.update { it.copy(message = msg) }
 
     fun setReverb(r: ReverbParams) = _state.update { it.copy(reverb = r) }
 
@@ -209,5 +255,8 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(isPlaying = false) }
     }
 
-    override fun onCleared() = releasePlayer()
+    override fun onCleared() {
+        recorder?.stop()
+        releasePlayer()
+    }
 }
