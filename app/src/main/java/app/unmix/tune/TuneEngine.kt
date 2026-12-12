@@ -76,15 +76,29 @@ class TuneEngine(context: Context) {
     }
 
     /** 補正して tuned.wav を作る */
-    fun render(f0: FloatArray, params: TuneParams, onProgress: (Float) -> Unit) {
+    fun render(f0: FloatArray, params: TuneParams, reverbParams: ReverbParams, onProgress: (Float) -> Unit) {
         val frames = ((sourceWav.length() - WavWriter.HEADER_SIZE) / 4).toInt()
         val input = ShortArray(frames * 2)
         var k = 0
         readSamples { buf, n -> System.arraycopy(buf, 0, input, k, n * 2); k += n * 2 }
         val ratio = PitchCorrector.ratios(f0, params)
         val tmp = File(dir, "tuned.tmp")
-        WavWriter(tmp).use { w -> Psola.process(input, f0, ratio, { l, r, c -> w.write(l, r, c) }, onProgress) }
+        val reverb = Reverb(reverbParams)
+        WavWriter(tmp).use { w ->
+            Psola.process(input, f0, ratio, { l, r, c ->
+                reverb.process(l, r, c)
+                if (reverbParams.enabled) for (i in 0 until c) { l[i] = softClip(l[i]); r[i] = softClip(r[i]) }
+                w.write(l, r, c)
+            }, onProgress)
+        }
         tmp.renameTo(tunedWav)
+    }
+
+    /** 0.9 を超えた分だけやわらかく丸める（リバーブで音が割れないように） */
+    private fun softClip(x: Float): Float {
+        val a = kotlin.math.abs(x)
+        if (a <= 0.9f) return x
+        return kotlin.math.sign(x) * (0.9f + 0.1f * kotlin.math.tanh((a - 0.9f) / 0.1f))
     }
 
     /** source.wav を先頭から順に読む。@return 総フレーム数 */

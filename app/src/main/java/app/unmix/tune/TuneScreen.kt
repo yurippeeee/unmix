@@ -12,6 +12,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
@@ -94,7 +96,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
     // 2. キーと補正
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text("2. キーと補正の設定", style = MaterialTheme.typography.titleMedium)
+            Text("2. 補正とエフェクトの設定", style = MaterialTheme.typography.titleMedium)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("キー")
                 var open by remember { mutableStateOf(false) }
@@ -131,8 +133,32 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                 Text("ケロケロ", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                 Text("自然", style = MaterialTheme.typography.bodySmall)
             }
+
+            // リバーブ
+            Text("リバーブ", style = MaterialTheme.typography.titleSmall)
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                for (pr in ReverbPreset.entries) {
+                    FilterChip(
+                        selected = s.reverb.preset == pr,
+                        onClick = { vm.setReverb(s.reverb.copy(preset = pr)) },
+                        label = { Text(pr.label) },
+                    )
+                }
+            }
+            if (s.reverb.preset != ReverbPreset.NONE) {
+                Text("量: ${(s.reverb.mix * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium)
+                Slider(value = s.reverb.mix, onValueChange = { vm.setReverb(s.reverb.copy(mix = it)) })
+                Text("長さ", style = MaterialTheme.typography.bodyMedium)
+                Slider(value = s.reverb.length, onValueChange = { vm.setReverb(s.reverb.copy(length = it)) })
+                Row {
+                    Text("短い", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    Text("長い", style = MaterialTheme.typography.bodySmall)
+                }
+            }
+
+            val changed = s.hasTuned && (s.tunedParams != s.params || s.tunedReverb != s.reverb)
             Button(onClick = vm::render, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                Text(if (s.hasTuned && s.tunedParams != s.params) "この設定で補正し直す" else "補正する")
+                Text(if (changed) "この設定でかけ直す" else "補正・エフェクトをかける")
             }
         }
     }

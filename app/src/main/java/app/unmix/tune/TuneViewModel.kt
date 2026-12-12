@@ -29,6 +29,8 @@ data class TuneUiState(
     val ratios: FloatArray? = null,    // 現在の設定でのプレビュー
     val hasTuned: Boolean = false,
     val tunedParams: TuneParams? = null,
+    val reverb: ReverbParams = ReverbParams(),
+    val tunedReverb: ReverbParams? = null,
     val listenTuned: Boolean = true,
     val isPlaying: Boolean = false,
     val positionMs: Long = 0,
@@ -104,6 +106,8 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(ratios = PitchCorrector.ratios(f0, s.params)) }
     }
 
+    fun setReverb(r: ReverbParams) = _state.update { it.copy(reverb = r) }
+
     fun render() {
         val s = _state.value
         val f0 = s.f0 ?: return
@@ -111,11 +115,12 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(busy = "補正中", progress = 0) }
         viewModelScope.launch {
             val r = withContext(Dispatchers.Default) {
-                runCatching { engine.render(f0, s.params) { p -> progress("補正中", p * 100) } }
+                runCatching { engine.render(f0, s.params, s.reverb) { p -> progress("補正中", p * 100) } }
             }
             _state.update {
                 it.copy(
                     busy = null, hasTuned = r.isSuccess, tunedParams = if (r.isSuccess) s.params else null,
+                    tunedReverb = if (r.isSuccess) s.reverb else null,
                     listenTuned = true, message = r.exceptionOrNull()?.let { e -> "補正に失敗しました: ${e.message}" },
                 )
             }
