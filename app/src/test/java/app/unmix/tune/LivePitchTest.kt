@@ -25,7 +25,7 @@ class LivePitchTest {
         val out = mutableListOf<Float>()
         val signal = tone(69.3, 1.0) + FloatArray(SAMPLE_RATE / 2) + tone(62.0, 1.0)
         for (x in signal) live.push(x) { hz, _ -> out += hz }
-        println("frames=${out.size}")
+        println("frames=${out.size} a=" + out.subList(10, 95).joinToString(" ") { "%.0f".format(it) } + " d=" + out.subList(165, 245).joinToString(" ") { "%.0f".format(it) })
         assertTrue(kotlin.math.abs(signal.size / HOP - out.size) <= 6)
         val a = out.subList(10, 95).map { PitchCorrector.hzToMidi(it) }
         assertTrue(a.all { kotlin.math.abs(it - 69.3f) < 0.1f })

@@ -14,56 +14,79 @@ const val SAMPLE_RATE = 44100
 /** 解析フレームの間隔（10ms） */
 const val HOP = 441
 
-/** 歌声の音程（基本周波数）を YIN 法で求める。 */
+/**
+ * 歌声の音程（基本周波数）を求める。
+ * YIN の正規化差分関数から周期の候補を複数出し、前後のつながりが自然な候補を Viterbi で選ぶ（pYIN の考え方）。
+ * 張り上げた声で起きやすいオクターブ・5度の誤検出を抑える。
+ */
 object PitchDetector {
     private const val DS = 4                       // 11025Hz に間引いて計算
     private const val DS_RATE = SAMPLE_RATE / DS
     private const val WINDOW = 512
     private const val MIN_LAG = DS_RATE / 1000     // 1000Hz
     private const val MAX_LAG = DS_RATE / 65       // 65Hz
-    private const val THRESHOLD = 0.12f
+    private const val MAX_CANDS = 8                // 実候補 + 1オクターブ上の仮候補
+    private const val REAL_CANDS = 5
+    private const val OCTAVE_UP_COST = 0.03f       // 仮候補（2倍の周波数）の追加コスト
+    private const val CAND_MAX_D = 0.5f            // これより悪い周期候補は捨てる
+    private const val JUMP_COST = 0.035f           // 1半音飛ぶごとのコスト
+    private const val VOICING_COST = 0.15f         // 有声⇔無声の切り替えコスト
+    private const val UNVOICED_COST = 0.3f         // 音量があるのに無声とみなすコスト
 
-    /** 44.1kHz モノラル → 11025Hz（簡易ローパス＋間引き）。曲全体を持つとメモリを食うので段階的に作れるようにする */
+    /** 2kHz の4次バターワース・ローパス（間引きの前の折り返し防止） */
+    private class AntiAlias {
+        private val q = floatArrayOf(0.5412f, 1.3066f) // 4次バターワースの2段の Q
+        private val coef: Array<FloatArray>
+        private val z = Array(2) { FloatArray(2) }
+
+        init {
+            val w0 = 2 * PI * 2000.0 / SAMPLE_RATE
+            coef = Array(2) { k ->
+                val alpha = kotlin.math.sin(w0) / (2 * q[k])
+                val c = cos(w0)
+                val a0 = 1 + alpha
+                floatArrayOf(
+                    ((1 - c) / 2 / a0).toFloat(), ((1 - c) / a0).toFloat(), ((1 - c) / 2 / a0).toFloat(),
+                    (-2 * c / a0).toFloat(), ((1 - alpha) / a0).toFloat(),
+                )
+            }
+        }
+
+        fun process(x: Float): Float {
+            var v = x
+            for (k in 0..1) {
+                val c = coef[k]
+                val y = c[0] * v + z[k][0]
+                z[k][0] = c[1] * v - c[3] * y + z[k][1]
+                z[k][1] = c[2] * v - c[4] * y
+                v = y
+            }
+            return v
+        }
+    }
+
+    /** 44.1kHz モノラル → 11025Hz。曲全体を持つとメモリを食うので段階的に作れるようにする */
     class Downsampler {
         private val out = FloatArrayBuilder()
-        private var acc = 0f
+        private val lp = AntiAlias()
         private var n = 0
         fun push(x: Float) {
-            acc += x; n++
-            if (n == DS) { out.add(acc / DS); acc = 0f; n = 0 }
+            val y = lp.process(x)
+            if (++n == DS) { out.add(y); n = 0 }
         }
         fun result(): FloatArray = out.toArray()
     }
 
-    /** @return フレームごとの基本周波数（Hz）。0 は無声（息・子音・無音） */
-    fun detect(ds: FloatArray, totalFrames: Long, onProgress: (Float) -> Unit = {}): FloatArray {
-        val nFrames = (totalFrames / HOP + 1).toInt()
-        val f0 = FloatArray(nFrames)
-        val rms = FloatArray(nFrames)
-        val d = FloatArray(MAX_LAG + 2)
-        val span = WINDOW + MAX_LAG
-        for (i in 0 until nFrames) {
-            val center = (i.toLong() * HOP / DS).toInt()
-            val start = center - span / 2
-            if (start < 0 || start + span > ds.size) continue
-            var e = 0f
-            for (j in 0 until WINDOW) e += ds[start + j] * ds[start + j]
-            rms[i] = sqrt(e / WINDOW)
-            f0[i] = yin(ds, start, d)
-            if (i % 500 == 0) onProgress(i.toFloat() / nFrames)
-        }
-        // 小さすぎる音は無声扱い
-        val loud = rms.filter { it > 0 }.sorted()
-        if (loud.isNotEmpty()) {
-            val ref = loud[(loud.size * 0.95).toInt().coerceAtMost(loud.size - 1)]
-            for (i in f0.indices) if (rms[i] < ref * 0.03f) f0[i] = 0f
-        }
-        return cleanup(f0)
-    }
+    /**
+     * ds[start ..< start + WINDOW + MAX_LAG] の周期候補を求める。
+     * @return 候補数。hz[i] が周波数、cost[i] が正規化差分（小さいほど確か）
+     */
+    private val allHz = ThreadLocal.withInitial { FloatArray(48) }
+    private val allCost = ThreadLocal.withInitial { FloatArray(48) }
 
-    /** ds[start ..< start + WINDOW + MAX_LAG] の基本周波数（Hz）。周期が見つからなければ 0 */
-    fun yin(ds: FloatArray, start: Int, d: FloatArray = FloatArray(MAX_LAG + 2)): Float {
-        // 差分関数
+    fun candidates(ds: FloatArray, start: Int, d: FloatArray, hz: FloatArray, cost: FloatArray): Int {
+        val allHz = allHz.get()
+        val allCost = allCost.get()
         for (tau in 1..MAX_LAG) {
             var s = 0f
             for (j in 0 until WINDOW) {
@@ -72,60 +95,139 @@ object PitchDetector {
             }
             d[tau] = s
         }
-        // 累積平均正規化
         var sum = 0f
-        var found = -1
-        var bestTau = -1
-        var bestVal = Float.MAX_VALUE
         for (tau in 1..MAX_LAG) {
             sum += d[tau]
             d[tau] = if (sum > 0) d[tau] * tau / sum else 1f
-            if (tau >= MIN_LAG && d[tau] < bestVal) { bestVal = d[tau]; bestTau = tau }
         }
-        var tau = MIN_LAG
-        while (tau <= MAX_LAG) {
-            if (d[tau] < THRESHOLD) {
-                while (tau + 1 <= MAX_LAG && d[tau + 1] < d[tau]) tau++
-                found = tau
-                break
+        // 極小点をすべて集める
+        var m = 0
+        for (t in MIN_LAG until MAX_LAG) {
+            val v = d[t]
+            if (v >= CAND_MAX_D || v > d[t - 1] || v > d[t + 1] || m >= allHz.size) continue
+            val a = d[t - 1]; val c = d[t + 1]
+            val den = a - 2 * v + c
+            val shift = if (abs(den) > 1e-9f) (0.5f * (a - c) / den).coerceIn(-0.5f, 0.5f) else 0f
+            allHz[m] = DS_RATE / (t + shift)
+            allCost[m] = (v - 0.25f * (a - c) * shift).coerceAtLeast(0f)
+            m++
+        }
+        // きれいな周期音では周期の整数倍すべてに極小が出るので、短い周期（高い音）を少し優先して残す
+        val bias = { k: Int -> 0.03f * (ln(allHz[0] / allHz[k]) / ln(2f)) }
+        val order = (0 until m).sortedBy { allCost[it] + bias(it) }
+        var count = 0
+        for (k in order) {
+            if (count >= REAL_CANDS) break
+            hz[count] = allHz[k]; cost[count] = allCost[k] + bias(k); count++
+        }
+        // 長い周期（低い候補）は、その約数の周期にも良い候補があれば少し不利にする（オクターブ下の誤り防止）
+        for (i in 0 until count) for (k in 0 until count) {
+            if (i == k) continue
+            val ratio = hz[k] / hz[i]
+            if ((abs(ratio - 2f) < 0.06f || abs(ratio - 3f) < 0.09f) && cost[k] < 0.25f) cost[i] += 0.05f
+        }
+        val real = count
+        // 1オクターブ上の仮候補。張り上げた声では声帯の振動が1回おきに揺れて「半分の高さ」の周期しか
+        // 見えない瞬間がある（周期倍化）。仮候補を置いておくと、前後のつながりで元の高さのまま追える
+        for (i in 0 until real) {
+            val f2 = 2 * hz[i]
+            if (f2 > 1000f || count >= MAX_CANDS) continue
+            if ((0 until count).any { semis(hz[it], f2) < 0.5f }) continue
+            hz[count] = f2; cost[count] = cost[i] + OCTAVE_UP_COST; count++
+        }
+        return count
+    }
+
+    private fun semis(a: Float, b: Float) = abs(12f * (ln(a / b) / ln(2f)))
+
+    /** @return フレームごとの基本周波数（Hz）。0 は無声（息・子音・無音） */
+    fun detect(ds: FloatArray, totalFrames: Long, onProgress: (Float) -> Unit = {}): FloatArray {
+        val nFrames = (totalFrames / HOP + 1).toInt()
+        val candHz = Array(nFrames) { FloatArray(MAX_CANDS) }
+        val candCost = Array(nFrames) { FloatArray(MAX_CANDS) }
+        val candN = IntArray(nFrames)
+        val rms = FloatArray(nFrames)
+        val d = FloatArray(MAX_LAG + 2)
+        val span = WINDOW + MAX_LAG
+        for (i in 0 until nFrames) {
+            val center = (i.toLong() * HOP / DS).toInt()
+            val start = center - span / 2
+            if (start < 0 || start + span > ds.size) continue
+            var e = 0f
+            for (j in 0 until WINDOW) e += ds[start + span / 2 - WINDOW / 2 + j].let { it * it }
+            rms[i] = sqrt(e / WINDOW)
+            candN[i] = candidates(ds, start, d, candHz[i], candCost[i])
+            if (i % 500 == 0) onProgress(i.toFloat() / nFrames * 0.9f)
+        }
+        // 小さすぎる音は無声
+        val loud = rms.filter { it > 0 }.sorted()
+        val gate = if (loud.isEmpty()) 0f else loud[(loud.size * 0.95).toInt().coerceAtMost(loud.size - 1)] * 0.03f
+
+        // Viterbi（状態 = 候補 0..n-1、無声 = MAX_CANDS）
+        val U = MAX_CANDS
+        var prev = FloatArray(MAX_CANDS + 1) { Float.MAX_VALUE }
+        val back = Array(nFrames) { IntArray(MAX_CANDS + 1) }
+        for (i in 0 until nFrames) {
+            val quiet = rms[i] < gate
+            val cur = FloatArray(MAX_CANDS + 1) { Float.MAX_VALUE }
+            for (s in 0..U) {
+                if (s < U && s >= candN[i]) continue
+                val em = if (s == U) (if (quiet) 0f else UNVOICED_COST) else candCost[i][s] + if (quiet) 1f else 0f
+                if (i == 0) { cur[s] = em; continue }
+                var best = Float.MAX_VALUE
+                var arg = U
+                for (p in 0..U) {
+                    if (prev[p] == Float.MAX_VALUE) continue
+                    val tr = when {
+                        s == U && p == U -> 0f
+                        s == U || p == U -> VOICING_COST
+                        else -> JUMP_COST * semis(candHz[i][s], candHz[i - 1][p])
+                    }
+                    val v = prev[p] + tr
+                    if (v < best) { best = v; arg = p }
+                }
+                cur[s] = best + em
+                back[i][s] = arg
             }
-            tau++
+            prev = cur
         }
-        if (found < 0) {
-            if (bestVal < 0.2f) found = bestTau else return 0f
+        val f0 = FloatArray(nFrames)
+        var s = (0..U).minBy { prev[it] }
+        for (i in nFrames - 1 downTo 0) {
+            f0[i] = if (s == U) 0f else candHz[i][s]
+            s = back[i][s]
         }
-        // 放物線補間
-        val t = found
-        val refined = if (t in 2 until MAX_LAG) {
-            val a = d[t - 1]; val b = d[t]; val c = d[t + 1]
-            val den = a - 2 * b + c
-            if (abs(den) > 1e-9f) t + 0.5f * (a - c) / den else t.toFloat()
-        } else t.toFloat()
-        return DS_RATE / refined
+        onProgress(1f)
+        return cleanup(f0)
     }
 
     /**
      * マイク入力用のリアルタイム版。44.1kHz のサンプルを少しずつ入れると、
-     * 10ms ごとに音程（Hz、無声なら 0）と音量を返す。
+     * 10ms ごとに音程（Hz、無声なら 0）と音量を返す。直前の音程から飛ぶ候補は選びにくくする。
      */
     class Live(private val gate: Float = 0.01f) {
         private val span = WINDOW + MAX_LAG
         private val ring = FloatArray(span)
         private val lin = FloatArray(span)
         private val d = FloatArray(MAX_LAG + 2)
-        private var acc = 0f
+        private val lp = AntiAlias()
+        private val hz = FloatArray(MAX_CANDS)
+        private val cost = FloatArray(MAX_CANDS)
         private var n = 0
         private var sinceHop = 0
         private var filled = 0
         private var w = 0
+        private var prevHz = 0f
+        private var disagree = 0
         private val recent = FloatArray(3)
         private var ri = 0
 
         /** @param onFrame (hz, rms) が 10ms ごとに呼ばれる */
         fun push(x: Float, onFrame: (Float, Float) -> Unit) {
-            acc += x; n++
-            if (n < DS) return
-            ring[w] = acc / DS; acc = 0f; n = 0
+            val y = lp.process(x)
+            if (++n < DS) return
+            n = 0
+            ring[w] = y
             w = (w + 1) % span
             if (filled < span) filled++
             sinceHop += DS
@@ -135,25 +237,39 @@ object PitchDetector {
             var e = 0f
             for (i in span - WINDOW until span) e += lin[i] * lin[i]
             val rms = sqrt(e / WINDOW)
-            val hz = if (rms < gate) 0f else yin(lin, 0, d)
+            var out = 0f
+            if (rms >= gate) {
+                val c = candidates(lin, 0, d, hz, cost)
+                var best = -1
+                var bestV = UNVOICED_COST + if (prevHz > 0) VOICING_COST else 0f
+                for (k in 0 until c) {
+                    val v = cost[k] + if (prevHz > 0) JUMP_COST * semis(hz[k], prevHz) else VOICING_COST
+                    if (v < bestV) { bestV = v; best = k }
+                }
+                if (best >= 0) out = hz[best]
+                // つながり優先で誤った高さに張り付かないよう、一番確かな候補と食い違う状態が続いたら乗り換える
+                var top = -1
+                for (k in 0 until c) if (top < 0 || cost[k] < cost[top]) top = k
+                if (top >= 0 && out > 0 && semis(hz[top], out) > 1f && cost[top] + 0.05f < cost[best]) {
+                    if (++disagree >= 5) { out = hz[top]; disagree = 0 }
+                } else disagree = 0
+            }
+            prevHz = out
             // 直近3つの中央値でちらつきを抑える
-            recent[ri] = hz; ri = (ri + 1) % 3
-            val sorted = recent.sorted()
-            val out = if (hz == 0f) 0f else sorted.filter { it > 0 }.let { if (it.isEmpty()) hz else it[it.size / 2] }
-            onFrame(out, rms)
+            recent[ri] = out; ri = (ri + 1) % 3
+            val voiced = recent.filter { it > 0 }.sorted()
+            onFrame(if (out == 0f || voiced.isEmpty()) out else voiced[voiced.size / 2], rms)
         }
     }
 
-    /** オクターブ誤りや短い途切れを取り除く */
+    /** 短い途切れ・ちらつきを取り除く */
     private fun cleanup(f0: FloatArray): FloatArray {
         val out = f0.copyOf()
-        // メディアンフィルタ（有声部分のみ）
         for (i in f0.indices) {
             if (f0[i] <= 0) continue
             val w = (maxOf(0, i - 2)..minOf(f0.size - 1, i + 2)).map { f0[it] }.filter { it > 0 }.sorted()
             out[i] = w[w.size / 2]
         }
-        // 50ms 未満の有声区間は無声に
         var i = 0
         while (i < out.size) {
             if (out[i] > 0) {

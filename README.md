@@ -24,4 +24,4 @@ debug 署名鍵はリポジトリに固定（`app/debug.keystore`）なので、
   - 重みは fp16 で保存（約60MB、fp32 比 SNR 約78dB）し、APK に同梱
 - 推論: ONNX Runtime Android（CPU）。7.8秒ずつ 25% 重ねて処理し、クロスフェードで結合
 - コード推定: ギター（なければ「その他」）のクロマ＋ベースのルート音でテンプレート照合し、Viterbi で平滑化（`ChordAnalyzer.kt`、モデル不要）
-- ピッチ補正: YIN で音程検出 → 音階の近い音へ（往復ローパスでビブラートを保持）→ TD-PSOLA で声色を保って音程変更（`tune/PitchDsp.kt`）
+- ピッチ補正: YIN の候補 + Viterbi（pYIN 風、張り上げ声のオクターブ誤り対策つき）で音程検出 → 音階の近い音へ（往復ローパスでビブラートを保持）→ TD-PSOLA で声色を保って音程変更（`tune/PitchDsp.kt`）
