@@ -44,8 +44,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.graphics.Color
@@ -198,7 +198,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                     modifier = Modifier.weight(1f),
                 )
             }
-            PitchGraph(f0, s.ratios, s.positionMs, s.params, Modifier.fillMaxWidth().height(220.dp))
+            PitchGraph(f0, s.ratios, s.positionMs, s.params, Modifier.fillMaxWidth().height(220.dp).clipToBounds())
             Text(
                 "灰色: 元の音程　色つき: 補正後（今の設定のプレビュー）　横線: 音階の音",
                 style = MaterialTheme.typography.bodySmall,
@@ -250,41 +250,33 @@ private fun LiveCard(live: LiveUi, params: TuneParams, vm: TuneViewModel) {
             KeySelector(params) { vm.setParams(it) }
 
             val check = if (live.hz > 0) NoteCheck.of(live.hz, params.keyRoot, params.scale) else null
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                Text(
-                    check?.let { NoteCheck.name(it.nearest) } ?: "−",
-                    fontSize = 48.sp, fontWeight = FontWeight.Bold,
-                    color = when {
-                        check == null -> MaterialTheme.colorScheme.onSurfaceVariant
-                        !check.inKey -> bad
-                        kotlin.math.abs(check.cents) <= 15 -> good
-                        else -> warn
-                    },
-                )
-                Column {
-                    if (check != null) {
-                        val c = check.cents.toInt()
-                        Text(
-                            when {
-                                kotlin.math.abs(c) <= 15 -> "ぴったり（${if (c >= 0) "+" else ""}${c}セント）"
-                                c > 0 -> "高め +${c}セント"
-                                else -> "低め ${c}セント"
-                            },
-                            style = MaterialTheme.typography.bodyLarge,
-                        )
-                        Text(
-                            if (check.inKey) "キーの音 ✓"
-                            else "キー外の音（近いキーの音: ${NoteCheck.name(check.nearestInKey)}）",
-                            color = if (check.inKey) good else bad,
-                            style = MaterialTheme.typography.bodyMedium,
-                        )
-                    } else {
-                        Text("声を出すと表示されます", style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
+            val color = when {
+                check == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                !check.inKey -> bad
+                kotlin.math.abs(check.cents) <= 15 -> good
+                else -> warn
             }
+            val c = check?.cents?.toInt() ?: 0
+            Text(
+                when {
+                    check == null -> "−"
+                    !check.inKey -> "キー外"
+                    kotlin.math.abs(c) <= 15 -> "ぴったり"
+                    c > 0 -> "高め"
+                    else -> "低め"
+                },
+                fontSize = 40.sp, fontWeight = FontWeight.Bold, color = color,
+            )
+            Text(
+                when {
+                    check == null -> "声を出すと表示されます"
+                    !check.inKey -> "キーに入っていない音です"
+                    else -> "${if (c >= 0) "+" else ""}${c}セント"
+                },
+                style = MaterialTheme.typography.bodyLarge,
+            )
             CentsMeter(check?.cents, check?.inKey ?: true, Modifier.fillMaxWidth().height(36.dp))
-            LiveGraph(live.history, params, Modifier.fillMaxWidth().height(180.dp))
+            LiveGraph(live.history, params, Modifier.fillMaxWidth().height(180.dp).clipToBounds())
             Text("直近5秒の音程（右端が今）。横線はキーの音", style = MaterialTheme.typography.bodySmall)
         }
     }
@@ -311,36 +303,22 @@ private fun LiveGraph(history: FloatArray, p: TuneParams, modifier: Modifier) {
     val grid = MaterialTheme.colorScheme.outlineVariant
     val scaleLine = MaterialTheme.colorScheme.outline
     val curve = MaterialTheme.colorScheme.primary
-    val textColor = MaterialTheme.colorScheme.onSurface
     Canvas(modifier) {
-        val voiced = history.filter { it > 0 }.map { PitchCorrector.hzToMidi(it) }
-        val recent = history.takeLast(100).filter { it > 0 }.map { PitchCorrector.hzToMidi(it) }
-        val mid = (recent.ifEmpty { voiced }).let { if (it.isEmpty()) 64f else (it.min() + it.max()) / 2 }
-        val range = 12f
-        val lo = mid - range / 2
-        val hi = mid + range / 2
+        val (lo, hi) = graphRange(history.filter { it > 0 }.map { PitchCorrector.hzToMidi(it) })
         fun y(m: Float) = size.height * (1f - (m - lo) / (hi - lo))
-        val paint = android.graphics.Paint().apply {
-            isAntiAlias = true
-            textSize = 11.dp.toPx()
-            color = android.graphics.Color.argb(
-                (textColor.alpha * 255).toInt(), (textColor.red * 255).toInt(),
-                (textColor.green * 255).toInt(), (textColor.blue * 255).toInt(),
-            )
-        }
         for (m in ceil(lo).toInt()..floor(hi).toInt()) {
             val inScale = Math.floorMod(m - p.keyRoot, 12) in p.scale.intervals
             drawLine(if (inScale) scaleLine else grid, Offset(0f, y(m.toFloat())), Offset(size.width, y(m.toFloat())),
                 if (inScale) 1.2.dp.toPx() else 0.5.dp.toPx())
-            if (inScale) drawContext.canvas.nativeCanvas.drawText(NoteCheck.name(m), 4.dp.toPx(), y(m.toFloat()) - 2.dp.toPx(), paint)
         }
         val path = Path()
         var drawing = false
         for (i in history.indices) {
             val v = history[i]
-            if (v <= 0f) { drawing = false; continue }
+            val m = if (v > 0f) PitchCorrector.hzToMidi(v) else Float.NaN
+            if (m.isNaN() || m < lo || m > hi) { drawing = false; continue }
             val px = size.width * i / (history.size - 1)
-            val py = y(PitchCorrector.hzToMidi(v))
+            val py = y(m)
             if (drawing) path.lineTo(px, py) else path.moveTo(px, py)
             drawing = true
         }
@@ -353,6 +331,17 @@ private fun formatSec(ms: Long): String {
     return "%d:%02d".format(s / 60, s % 60)
 }
 
+/** 表示する音程の範囲（外れ値に引っぱられないよう 5〜95% の範囲で決める。8〜24半音） */
+private fun graphRange(midis: List<Float>): Pair<Float, Float> {
+    if (midis.isEmpty()) return 58f to 70f
+    val s = midis.sorted()
+    val p5 = s[(s.size * 0.05).toInt()]
+    val p95 = s[(s.size * 0.95).toInt().coerceAtMost(s.size - 1)]
+    val mid = (p5 + p95) / 2
+    val range = (p95 - p5 + 4f).coerceIn(8f, 24f)
+    return (mid - range / 2) to (mid + range / 2)
+}
+
 /** 再生位置の前後3秒の音程グラフ */
 @Composable
 private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p: TuneParams, modifier: Modifier) {
@@ -361,42 +350,26 @@ private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p:
     val orig = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
     val tuned = MaterialTheme.colorScheme.primary
     val head = MaterialTheme.colorScheme.error
-    val textColor = MaterialTheme.colorScheme.onSurface
     Canvas(modifier) {
         val center = (positionMs / 10).toInt()
         val half = 300
         val from = (center - half).coerceAtLeast(0)
         val to = (center + half).coerceAtMost(f0.size - 1)
-        val voiced = (from..to).filter { f0[it] > 0 }.map { PitchCorrector.hzToMidi(f0[it]) }
-        val mid = if (voiced.isEmpty()) 64f else (voiced.min() + voiced.max()) / 2
-        val range = maxOf(8f, if (voiced.isEmpty()) 0f else voiced.max() - voiced.min() + 2f)
-        val lo = mid - range / 2
-        val hi = mid + range / 2
+        val (lo, hi) = graphRange((from..to).filter { f0[it] > 0 }.map { PitchCorrector.hzToMidi(f0[it]) })
         fun y(m: Float) = size.height * (1f - (m - lo) / (hi - lo))
         fun x(i: Int) = size.width * ((i - (center - half)).toFloat() / (2 * half))
 
-        val paint = android.graphics.Paint().apply {
-            isAntiAlias = true
-            textSize = 11.dp.toPx()
-            color = android.graphics.Color.argb(
-                (textColor.alpha * 255).toInt(), (textColor.red * 255).toInt(),
-                (textColor.green * 255).toInt(), (textColor.blue * 255).toInt(),
-            )
-        }
         for (m in ceil(lo).toInt()..floor(hi).toInt()) {
             val inScale = Math.floorMod(m - p.keyRoot, 12) in p.scale.intervals
             drawLine(if (inScale) scaleLine else grid, Offset(0f, y(m.toFloat())), Offset(size.width, y(m.toFloat())),
                 if (inScale) 1.2.dp.toPx() else 0.5.dp.toPx())
-            if (inScale) drawContext.canvas.nativeCanvas.drawText(
-                NOTE_NAMES[Math.floorMod(m, 12)] + (m / 12 - 1), 4.dp.toPx(), y(m.toFloat()) - 2.dp.toPx(), paint,
-            )
         }
         fun curve(value: (Int) -> Float?, color: androidx.compose.ui.graphics.Color, width: Float) {
             val path = Path()
             var drawing = false
             for (i in from..to) {
                 val v = value(i)
-                if (v == null) { drawing = false; continue }
+                if (v == null || v < lo || v > hi) { drawing = false; continue }
                 if (drawing) path.lineTo(x(i), y(v)) else path.moveTo(x(i), y(v))
                 drawing = true
             }
