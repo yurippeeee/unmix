@@ -1,139 +1,205 @@
 package app.unmix.split
 
-import java.io.OutputStream
-import java.io.RandomAccessFile
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.sqrt
 
 /**
  * 分割の計算部分（Android 依存なし）。
- * 入力は WavWriter 形式（44バイトヘッダ・16bitステレオ・44.1kHz）の WAV。
+ * 位置はすべて「44.1kHz 換算のフレーム」で扱う（元のサンプリング周波数に関係なく共通の目盛り）。
  */
 object SplitCore {
     const val RATE = 44100
-    const val HEADER = 44
 
-    /** 区切り位置（フレーム）から区間 [start, end) の一覧を作る */
+    /** 区切り位置から区間 [start, end) の一覧を作る */
     fun segments(markers: List<Long>, total: Long): List<LongRange> {
         val cuts = (listOf(0L) + markers.filter { it in 1 until total }.distinct().sorted() + total)
         return cuts.zipWithNext { a, b -> a until b }.filter { !it.isEmpty() }
     }
 
-    /** WAV ヘッダ（16bit ステレオ） */
-    fun wavHeader(frames: Long, rate: Int = RATE): ByteArray {
-        val data = frames * 4
-        return ByteBuffer.allocate(HEADER).order(ByteOrder.LITTLE_ENDIAN).apply {
+    /** WAV ヘッダ（16bit） */
+    fun wavHeader(frames: Long, rate: Int, channels: Int): ByteArray {
+        val data = frames * 2 * channels
+        return ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray()); putInt((36 + data).toInt()); put("WAVE".toByteArray())
-            put("fmt ".toByteArray()); putInt(16); putShort(1); putShort(2)
-            putInt(rate); putInt(rate * 4); putShort(4); putShort(16)
+            put("fmt ".toByteArray()); putInt(16); putShort(1); putShort(channels.toShort())
+            putInt(rate); putInt(rate * 2 * channels); putShort((2 * channels).toShort()); putShort(16)
             put("data".toByteArray()); putInt(data.toInt())
         }.array()
     }
+}
 
-    /**
-     * src の区間 [start, end) を WAV として out に書く。
-     * @param fadeFrames 両端のフェード（つなぎ目のプツッという音を防ぐ）
-     */
-    fun writeSegment(src: RandomAccessFile, start: Long, end: Long, out: OutputStream, fadeFrames: Int) {
-        val frames = end - start
-        out.write(wavHeader(frames))
-        val n = 1 shl 15
-        val bb = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
-        var pos = 0L
-        val fade = minOf(fadeFrames.toLong(), frames / 2)
-        while (pos < frames) {
-            val c = minOf(n.toLong(), frames - pos).toInt()
-            bb.clear(); bb.limit(c * 4)
-            src.channel.read(bb, HEADER + (start + pos) * 4)
-            bb.flip()
-            if (fade > 0 && (pos < fade || pos + c > frames - fade)) {
-                val sb = bb.asShortBuffer()
-                for (i in 0 until c) {
-                    val f = pos + i
-                    val g = when {
-                        f < fade -> f.toFloat() / fade
-                        f >= frames - fade -> (frames - 1 - f).toFloat() / fade
-                        else -> 1f
-                    }
-                    if (g < 1f) {
-                        sb.put(2 * i, (sb.get(2 * i) * g).toInt().toShort())
-                        sb.put(2 * i + 1, (sb.get(2 * i + 1) * g).toInt().toShort())
-                    }
-                }
-            }
-            out.write(bb.array(), 0, c * 4)
-            pos += c
+/**
+ * 波形の概略（5ms ごとの最大振幅と 10ms ごとの音量）。デコードしながら少しずつ作れる。
+ * 2時間でも数MB なのでメモリに置ける。
+ */
+class Envelope {
+    private var peaks = FloatArray(1 shl 16)
+    private var rms = FloatArray(1 shl 15)
+    @Volatile var peakCount = 0
+        private set
+    private var rmsCount = 0
+
+    // 作成中の状態
+    private var srcPos = 0L
+    private var curPeak = 0f
+    private var curSum = 0.0
+    private var curN = 0
+    private var peakBin = 0L
+    private var rmsBin = 0L
+
+    /** 44.1kHz 換算で、ここまで波形ができている位置 */
+    val readyFrames: Long get() = peakCount.toLong() * SplitCore.RATE / PEAK_HZ
+
+    fun push(pcm: ShortArray, frames: Int, channels: Int, sampleRate: Int) {
+        for (i in 0 until frames) {
+            var v = 0
+            for (c in 0 until minOf(channels, 2)) v = maxOf(v, kotlin.math.abs(pcm[i * channels + c].toInt()))
+            val a = v / 32768f
+            val pb = srcPos * PEAK_HZ / sampleRate
+            if (pb != peakBin) { addPeak(curPeak); curPeak = 0f; peakBin = pb }
+            if (a > curPeak) curPeak = a
+            val rb = srcPos * RMS_HZ / sampleRate
+            if (rb != rmsBin) { addRms(if (curN > 0) sqrt(curSum / curN).toFloat() else 0f); curSum = 0.0; curN = 0; rmsBin = rb }
+            curSum += (a * a).toDouble(); curN++
+            srcPos++
         }
     }
 
-    /** 全体の波形（bins 個に分けた各区間の最大振幅 0〜1） */
-    fun overview(src: RandomAccessFile, total: Long, bins: Int): FloatArray {
+    fun finish() {
+        addPeak(curPeak)
+        addRms(if (curN > 0) sqrt(curSum / curN).toFloat() else 0f)
+    }
+
+    private fun addPeak(v: Float) {
+        if (peakCount == peaks.size) peaks = peaks.copyOf(peaks.size * 2)
+        peaks[peakCount] = v
+        peakCount++
+    }
+
+    private fun addRms(v: Float) {
+        if (rmsCount == rms.size) rms = rms.copyOf(rms.size * 2)
+        rms[rmsCount++] = v
+    }
+
+    /** 全体 total フレームを bins 個に分けた波形（未作成の部分は 0） */
+    fun overview(total: Long, bins: Int): FloatArray = window(0, total, bins)
+
+    /** [from, to) を bins 個に分けた波形 */
+    fun window(from: Long, to: Long, bins: Int): FloatArray {
         val out = FloatArray(bins)
-        if (total <= 0) return out
-        val n = 1 shl 15
-        val bb = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
-        var pos = 0L
-        while (pos < total) {
-            val c = minOf(n.toLong(), total - pos).toInt()
-            bb.clear(); bb.limit(c * 4)
-            src.channel.read(bb, HEADER + pos * 4)
-            bb.flip()
-            val sb = bb.asShortBuffer()
-            for (i in 0 until c) {
-                val b = ((pos + i) * bins / total).toInt()
-                val v = maxOf(kotlin.math.abs(sb.get(2 * i).toInt()), kotlin.math.abs(sb.get(2 * i + 1).toInt())) / 32768f
-                if (v > out[b]) out[b] = v
-            }
-            pos += c
+        if (to <= from) return out
+        val n = peakCount
+        for (b in 0 until bins) {
+            val a = ((from + (to - from) * b / bins) * PEAK_HZ / SplitCore.RATE)
+            val e = maxOf(a + 1, (from + (to - from) * (b + 1) / bins) * PEAK_HZ / SplitCore.RATE)
+            var m = 0f
+            var k = maxOf(0L, a)
+            while (k < e && k < n) { if (peaks[k.toInt()] > m) m = peaks[k.toInt()]; k++ }
+            out[b] = m
         }
         return out
     }
 
-    /** [from, to) の波形（bins 個の最大振幅）。範囲外は 0 */
-    fun window(src: RandomAccessFile, total: Long, from: Long, to: Long, bins: Int): FloatArray {
-        val out = FloatArray(bins)
-        val a = from.coerceIn(0, total)
-        val b = to.coerceIn(0, total)
-        if (b <= a) return out
-        val bb = ByteBuffer.allocate(((b - a) * 4).toInt()).order(ByteOrder.LITTLE_ENDIAN)
-        src.channel.read(bb, HEADER + a * 4)
-        bb.flip()
-        val sb = bb.asShortBuffer()
-        val span = (to - from).toDouble()
-        for (i in 0 until (b - a).toInt()) {
-            val k = (((a + i - from) / span) * bins).toInt().coerceIn(0, bins - 1)
-            val v = maxOf(kotlin.math.abs(sb.get(2 * i).toInt()), kotlin.math.abs(sb.get(2 * i + 1).toInt())) / 32768f
-            if (v > out[k]) out[k] = v
-        }
-        return out
-    }
-
-    /** around の前後 radius フレームで、10ms ごとの音量が一番小さい位置（その中心）を返す */
-    fun quietestNear(src: RandomAccessFile, total: Long, around: Long, radius: Long): Long {
-        val a = (around - radius).coerceIn(0, total)
-        val b = (around + radius).coerceIn(0, total)
-        if (b - a < 441) return around
-        val bb = ByteBuffer.allocate(((b - a) * 4).toInt()).order(ByteOrder.LITTLE_ENDIAN)
-        src.channel.read(bb, HEADER + a * 4)
-        bb.flip()
-        val sb = bb.asShortBuffer()
-        val win = 441
+    /** around の前後 radius フレームで一番音が小さい位置（10ms 単位）。波形未作成なら around のまま */
+    fun quietestNear(around: Long, radius: Long): Long {
+        val a = maxOf(0L, (around - radius) * RMS_HZ / SplitCore.RATE)
+        val b = minOf(rmsCount.toLong(), (around + radius) * RMS_HZ / SplitCore.RATE + 1)
+        if (b <= a) return around
         var best = around
-        var bestE = Double.MAX_VALUE
-        var i = 0
-        while (i + win <= (b - a).toInt()) {
-            var e = 0.0
-            for (k in i until i + win) {
-                val l = sb.get(2 * k).toDouble(); val r = sb.get(2 * k + 1).toDouble()
-                e += l * l + r * r
-            }
-            // 同じくらい静かなら元の位置に近いほうを選ぶ
-            val dist = kotlin.math.abs(a + i + win / 2 - around).toDouble() / radius
-            val score = sqrt(e / win) * (1 + 0.2 * dist)
-            if (score < bestE) { bestE = score; best = a + i + win / 2 }
-            i += win / 2
+        var bestScore = Float.MAX_VALUE
+        for (k in a until b) {
+            val center = (k * SplitCore.RATE / RMS_HZ) + SplitCore.RATE / RMS_HZ / 2
+            val dist = kotlin.math.abs(center - around).toFloat() / radius
+            val score = rms[k.toInt()] * (1 + 0.2f * dist)
+            if (score < bestScore) { bestScore = score; best = center }
         }
         return best
+    }
+
+    fun save(f: File) = DataOutputStream(f.outputStream().buffered()).use { o ->
+        o.writeInt(peakCount); for (i in 0 until peakCount) o.writeFloat(peaks[i])
+        o.writeInt(rmsCount); for (i in 0 until rmsCount) o.writeFloat(rms[i])
+    }
+
+    companion object {
+        const val PEAK_HZ = 200
+        const val RMS_HZ = 100
+
+        fun load(f: File): Envelope = Envelope().apply {
+            DataInputStream(f.inputStream().buffered()).use { i ->
+                val p = i.readInt(); peaks = FloatArray(maxOf(p, 1)) { if (it < p) i.readFloat() else 0f }; peakCount = p
+                val r = i.readInt(); rms = FloatArray(maxOf(r, 1)) { if (it < r) i.readFloat() else 0f }; rmsCount = r
+            }
+        }
+    }
+}
+
+/**
+ * デコードしながら一度に全区間へ振り分ける。区切りは 44.1kHz 換算のフレームで受け取り、元の周波数に直して切る。
+ * 区間の始まりはフェードイン、途中の区切りの手前はフェードアウトする（プツッ音防止）。
+ */
+class SegmentSplitter(
+    private val markers44: List<Long>,
+    private val fadeMs: Int,
+    private val sink: Sink,
+) {
+    interface Sink {
+        fun begin(index: Int, sampleRate: Int, channels: Int)
+        fun write(index: Int, pcm: ShortArray, frames: Int)
+        fun end(index: Int)
+    }
+
+    private var cuts: LongArray? = null      // 元の周波数での区切り
+    private var rate = 0
+    private var outCh = 0
+    private var fade = 0L
+    private var pos = 0L
+    private var seg = -1
+    private var buf = ShortArray(0)
+
+    fun push(pcm: ShortArray, frames: Int, channels: Int, sampleRate: Int) {
+        if (cuts == null) {
+            rate = sampleRate
+            outCh = minOf(channels, 2)
+            fade = fadeMs.toLong() * sampleRate / 1000
+            cuts = markers44.filter { it > 0 }.distinct().sorted().map { it * sampleRate / SplitCore.RATE }.toLongArray()
+        }
+        val c = cuts!!
+        if (buf.size < frames * outCh) buf = ShortArray(frames * outCh)
+        var i = 0
+        while (i < frames) {
+            val segIdx = c.count { it <= pos }
+            if (segIdx != seg) {
+                if (seg >= 0) sink.end(seg)
+                seg = segIdx
+                sink.begin(seg, rate, outCh)
+            }
+            val segStart = if (seg == 0) 0L else c[seg - 1]
+            val segEnd = if (seg < c.size) c[seg] else Long.MAX_VALUE
+            val n = minOf((frames - i).toLong(), segEnd - pos).toInt()
+            for (k in 0 until n) {
+                val f = pos + k
+                val g = when {
+                    seg > 0 && f - segStart < fade -> (f - segStart).toFloat() / fade
+                    segEnd != Long.MAX_VALUE && segEnd - 1 - f < fade -> (segEnd - 1 - f).toFloat() / fade
+                    else -> 1f
+                }
+                for (ch in 0 until outCh) {
+                    val v = pcm[(i + k) * channels + ch]
+                    buf[k * outCh + ch] = if (g < 1f) (v * g).toInt().toShort() else v
+                }
+            }
+            sink.write(seg, buf, n)
+            pos += n
+            i += n
+        }
+    }
+
+    fun finish() {
+        if (seg >= 0) sink.end(seg)
     }
 }

@@ -75,6 +75,10 @@ fun SplitContent(vm: SplitViewModel, snackbar: SnackbarHostState) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("2. 聴きながら区切る", style = MaterialTheme.typography.titleMedium)
+            if (s.waveProgress < 100) {
+                Text("波形を作成中 ${s.waveProgress}%（再生・区切りはもうできます）", style = MaterialTheme.typography.bodySmall)
+                LinearProgressIndicator(progress = { s.waveProgress / 100f }, modifier = Modifier.fillMaxWidth())
+            }
             Text("全体（タップでその位置へ）", style = MaterialTheme.typography.bodySmall)
             OverviewWave(s, Modifier.fillMaxWidth().height(64.dp).clipToBounds(), vm::seekTo)
             Text("拡大（前後3秒・左右にドラッグで微調整）", style = MaterialTheme.typography.bodySmall)
@@ -150,6 +154,7 @@ fun SplitContent(vm: SplitViewModel, snackbar: SnackbarHostState) {
             Button(onClick = { exportDir.launch(null) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
                 Text("フォルダを選んで${s.segments.size}個のWAVに書き出す")
             }
+            Text("元のファイルの音質（サンプリング周波数）のまま書き出します。長いファイルは書き出しに時間がかかります", style = MaterialTheme.typography.bodySmall)
         }
     }
 }

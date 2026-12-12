@@ -1,13 +1,13 @@
 package app.unmix.split
 
 import android.app.Application
+import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.unmix.audio.AudioDecoder
-import app.unmix.audio.StemPlayer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -25,9 +25,10 @@ class SplitUiState(
     val totalFrames: Long = 0,
     val positionFrames: Long = 0,
     val isPlaying: Boolean = false,
-    val markers: List<Long> = emptyList(),   // 区切り位置（フレーム、昇順）
+    val markers: List<Long> = emptyList(),   // 区切り位置（44.1kHz 換算フレーム、昇順）
     val overview: FloatArray = FloatArray(0),
     val zoom: FloatArray = FloatArray(0),    // 再生位置の前後3秒
+    val waveProgress: Int = 100,             // 波形の作成状況（裏で作る）
     val snapToQuiet: Boolean = false,
     val fade: Boolean = true,
     val baseName: String = "",
@@ -39,11 +40,11 @@ class SplitUiState(
     fun copy(
         name: String? = this.name, totalFrames: Long = this.totalFrames, positionFrames: Long = this.positionFrames,
         isPlaying: Boolean = this.isPlaying, markers: List<Long> = this.markers, overview: FloatArray = this.overview,
-        zoom: FloatArray = this.zoom, snapToQuiet: Boolean = this.snapToQuiet, fade: Boolean = this.fade,
-        baseName: String = this.baseName, playingSegment: Int = this.playingSegment, busy: String? = this.busy,
-        progress: Int = this.progress, message: String? = this.message,
-    ) = SplitUiState(name, totalFrames, positionFrames, isPlaying, markers, overview, zoom, snapToQuiet, fade,
-        baseName, playingSegment, busy, progress, message)
+        zoom: FloatArray = this.zoom, waveProgress: Int = this.waveProgress, snapToQuiet: Boolean = this.snapToQuiet,
+        fade: Boolean = this.fade, baseName: String = this.baseName, playingSegment: Int = this.playingSegment,
+        busy: String? = this.busy, progress: Int = this.progress, message: String? = this.message,
+    ) = SplitUiState(name, totalFrames, positionFrames, isPlaying, markers, overview, zoom, waveProgress, snapToQuiet,
+        fade, baseName, playingSegment, busy, progress, message)
 
     val segments get() = SplitCore.segments(markers, totalFrames)
 }
@@ -51,58 +52,95 @@ class SplitUiState(
 class SplitViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
     private val dir = File(app.filesDir, "split").apply { mkdirs() }
-    private val wav = File(dir, "source.wav")
+    private val uriFile = File(dir, "uri.txt")
     private val nameFile = File(dir, "name.txt")
     private val markersFile = File(dir, "markers.txt")
+    private val envFile = File(dir, "envelope.bin")
 
     private val _state = MutableStateFlow(SplitUiState())
     val state: StateFlow<SplitUiState> = _state
 
-    private var player: StemPlayer? = null
-    private var raf: RandomAccessFile? = null
+    private var uri: Uri? = null
+    private var player: UriPlayer? = null
+    private var envelope = Envelope()
+    private var waveJob: Job? = null
     private var ticker: Job? = null
     private var stopAt = Long.MAX_VALUE
 
     init {
-        if (wav.exists()) viewModelScope.launch { open(nameFile.takeIf { it.exists() }?.readText() ?: "音声") }
+        // 以前の版が作った変換ファイル（長い曲だと数GB）を消す
+        File(dir, "source.wav").delete(); File(dir, "source.tmp").delete()
+        // 前回のファイルを開き直す
+        val saved = uriFile.takeIf { it.exists() }?.readText()?.let(Uri::parse)
+        if (saved != null) open(saved, nameFile.takeIf { it.exists() }?.readText() ?: "音声", restore = true)
     }
 
-    fun pick(uri: Uri) {
-        val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+    fun pick(u: Uri) {
+        runCatching { ctx.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val name = ctx.contentResolver.query(u, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "音声"
-        release()
-        _state.update { SplitUiState(busy = "読み込み中", snapToQuiet = it.snapToQuiet, fade = it.fade) }
-        viewModelScope.launch {
-            val ok = withContext(Dispatchers.Default) {
-                runCatching {
-                    val tmp = File(dir, "source.tmp")
-                    AudioDecoder.decodeToWav(ctx, uri, tmp) { p -> _state.update { s -> s.copy(progress = (p * 100).toInt()) } }
-                    wav.delete(); tmp.renameTo(wav)
-                    nameFile.writeText(name)
-                    markersFile.delete()
-                }
-            }
-            ok.onSuccess { open(name) }
-                .onFailure { e -> _state.update { it.copy(busy = null, message = "読み込めませんでした: ${e.message}") } }
-        }
+        uriFile.writeText(u.toString())
+        nameFile.writeText(name)
+        markersFile.delete()
+        envFile.delete()
+        open(u, name, restore = false)
     }
 
-    private suspend fun open(name: String) {
+    private fun open(u: Uri, name: String, restore: Boolean) {
         release()
-        val r = RandomAccessFile(wav, "r")
-        val total = (r.length() - SplitCore.HEADER) / 4
-        val ov = withContext(Dispatchers.IO) { SplitCore.overview(r, total, 600) }
-        raf = r
-        player = StemPlayer(listOf(wav)).also { p ->
-            p.onEnded = { _state.update { s -> s.copy(isPlaying = false, playingSegment = -1) } }
+        val p = runCatching { UriPlayer(ctx, u) }.getOrElse {
+            _state.update { s -> s.copy(message = if (restore) null else "開けませんでした: ${it.message}") }
+            return
         }
-        val saved = markersFile.takeIf { it.exists() }?.readLines()?.mapNotNull { it.toLongOrNull() }?.sorted() ?: emptyList()
+        uri = u
+        p.onEnded = { _state.update { s -> s.copy(isPlaying = false, playingSegment = -1) } }
+        player = p
+        val markers = if (restore) markersFile.takeIf { it.exists() }?.readLines()?.mapNotNull { it.toLongOrNull() }?.sorted().orEmpty() else emptyList()
         _state.update {
             it.copy(
-                name = name, totalFrames = total, positionFrames = 0, overview = ov, markers = saved,
-                baseName = name.substringBeforeLast('.'), busy = null,
+                name = name, totalFrames = p.totalFrames, positionFrames = 0, markers = markers,
+                baseName = name.substringBeforeLast('.'), overview = FloatArray(0), zoom = FloatArray(0),
             )
         }
+        // 波形: 保存済みならすぐ使う。無ければ裏で作る（その間も再生・区切りはできる）
+        val cached = if (envFile.exists()) runCatching { Envelope.load(envFile) }.getOrNull() else null
+        if (cached != null) {
+            envelope = cached
+            _state.update { it.copy(waveProgress = 100) }
+            refreshWave()
+        } else buildWave(u)
+    }
+
+    private fun buildWave(u: Uri) {
+        val env = Envelope()
+        envelope = env
+        _state.update { it.copy(waveProgress = 0) }
+        waveJob = viewModelScope.launch(Dispatchers.Default) {
+            var lastUi = 0L
+            val r = runCatching {
+                AudioDecoder.decodePcm(ctx, u, { !isActive }, { p ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastUi > 500) {
+                        lastUi = now
+                        _state.update { it.copy(waveProgress = (p * 100).toInt().coerceAtMost(99)) }
+                        refreshWave()
+                    }
+                }) { pcm, frames, ch, sr -> env.push(pcm, frames, ch, sr) }
+            }
+            if (r.isSuccess) {
+                env.finish()
+                runCatching { env.save(envFile) }
+                // 実際の長さで補正（VBR の mp3 などは再生側の長さが少しずれることがある）
+                _state.update { it.copy(waveProgress = 100, totalFrames = maxOf(it.totalFrames, env.readyFrames)) }
+                refreshWave()
+            }
+        }
+    }
+
+    private fun refreshWave() {
+        val s = _state.value
+        val ov = envelope.overview(s.totalFrames, 600)
+        _state.update { it.copy(overview = ov) }
         refreshZoom()
     }
 
@@ -158,14 +196,13 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
         val p = player ?: return
         _state.update { it.copy(positionFrames = p.positionFrames) }
         val now = System.currentTimeMillis()
-        if (now - lastZoomAt > 90) { lastZoomAt = now; refreshZoom() }
+        if (now - lastZoomAt > 80) { lastZoomAt = now; refreshZoom() }
     }
 
     private fun refreshZoom() {
-        val r = raf ?: return
         val s = _state.value
         val half = 3L * SplitCore.RATE
-        val z = runCatching { SplitCore.window(r, s.totalFrames, s.positionFrames - half, s.positionFrames + half, 300) }.getOrNull() ?: return
+        val z = envelope.window(s.positionFrames - half, s.positionFrames + half, 300)
         _state.update { it.copy(zoom = z) }
     }
 
@@ -174,7 +211,7 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     fun addMarkerHere() {
         val s = _state.value
         var pos = player?.positionFrames ?: s.positionFrames
-        if (s.snapToQuiet) raf?.let { pos = SplitCore.quietestNear(it, s.totalFrames, pos, SplitCore.RATE / 4L) }
+        if (s.snapToQuiet) pos = envelope.quietestNear(pos, SplitCore.RATE / 4L)
         if (pos <= 0 || pos >= s.totalFrames) return
         if (s.markers.any { kotlin.math.abs(it - pos) < SplitCore.RATE / 20 }) {
             _state.update { it.copy(message = "近くに区切りがあります") }
@@ -205,30 +242,57 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     fun setFade(on: Boolean) = _state.update { it.copy(fade = on) }
     fun setBaseName(n: String) = _state.update { it.copy(baseName = n) }
 
-    // ---- 書き出し ----
+    // ---- 書き出し（元のサンプリング周波数のまま、1回のデコードで全区間を書く） ----
 
     fun exportTo(tree: Uri) {
+        val src = uri ?: return
         val s = _state.value
-        val r = raf ?: return
-        val segs = s.segments
+        val count = s.segments.size
         val base = s.baseName.ifBlank { "split" }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         pause()
         _state.update { it.copy(busy = "書き出し中", progress = 0) }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.Default) {
                 runCatching {
                     val resolver = ctx.contentResolver
                     val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                    val digits = maxOf(2, segs.size.toString().length)
-                    segs.forEachIndexed { i, seg ->
-                        val name = "%s_%0${digits}d.wav".format(base, i + 1)
-                        val doc = DocumentsContract.createDocument(resolver, parent, "audio/wav", name)!!
-                        resolver.openOutputStream(doc)!!.buffered().use { out ->
-                            SplitCore.writeSegment(r, seg.first, seg.last + 1, out, if (s.fade) 220 else 0)
+                    val digits = maxOf(2, count.toString().length)
+                    val tmp = File(ctx.cacheDir, "segment.wav")
+                    var raf: RandomAccessFile? = null
+                    var frames = 0L
+                    var rate = 44100
+                    var channels = 2
+                    var bytes = ByteArray(0)
+                    var written = 0
+                    val splitter = SegmentSplitter(s.markers, if (s.fade) 5 else 0, object : SegmentSplitter.Sink {
+                        override fun begin(index: Int, sampleRate: Int, channels_: Int) {
+                            rate = sampleRate; channels = channels_; frames = 0
+                            tmp.delete()
+                            raf = RandomAccessFile(tmp, "rw").also { it.write(ByteArray(44)) }
                         }
-                        _state.update { st -> st.copy(progress = (i + 1) * 100 / segs.size) }
+                        override fun write(index: Int, pcm: ShortArray, n: Int) {
+                            val len = n * channels * 2
+                            if (bytes.size < len) bytes = ByteArray(len)
+                            java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(pcm, 0, n * channels)
+                            raf!!.write(bytes, 0, len)
+                            frames += n
+                        }
+                        override fun end(index: Int) {
+                            raf!!.seek(0)
+                            raf!!.write(SplitCore.wavHeader(frames, rate, channels))
+                            raf!!.close()
+                            val name = "%s_%0${digits}d.wav".format(base, index + 1)
+                            val doc = DocumentsContract.createDocument(resolver, parent, "audio/wav", name)!!
+                            resolver.openOutputStream(doc)!!.use { out -> tmp.inputStream().use { it.copyTo(out, 1 shl 20) } }
+                            tmp.delete()
+                            written++
+                        }
+                    })
+                    AudioDecoder.decodePcm(ctx, src, { false }, { p -> _state.update { st -> st.copy(progress = (p * 100).toInt()) } }) { pcm, n, ch, sr ->
+                        splitter.push(pcm, n, ch, sr)
                     }
-                    segs.size
+                    splitter.finish()
+                    written
                 }
             }
             _state.update {
@@ -240,9 +304,9 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     fun clearMessage() = _state.update { it.copy(message = null) }
 
     private fun release() {
+        waveJob?.cancel()
         ticker?.cancel()
         player?.release(); player = null
-        raf?.close(); raf = null
     }
 
     override fun onCleared() = release()

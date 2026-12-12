@@ -15,11 +15,23 @@ class RawStereoWriter(file: File) : Closeable {
     var frames = 0L
         private set
 
+    private var block = ByteBuffer.allocate(8 * 8192).order(ByteOrder.LITTLE_ENDIAN)
+
     fun write(l: Float, r: Float) {
         buf.clear()
         buf.putFloat(l).putFloat(r)
         out.write(buf.array(), 0, 8)
         frames++
+    }
+
+    /** まとめて書く（速い） */
+    fun write(l: FloatArray, r: FloatArray, n: Int) {
+        if (block.capacity() < n * 8) block = ByteBuffer.allocate(n * 8).order(ByteOrder.LITTLE_ENDIAN)
+        block.clear()
+        val fb = block.asFloatBuffer()
+        for (i in 0 until n) { fb.put(l[i]); fb.put(r[i]) }
+        out.write(block.array(), 0, n * 8)
+        frames += n
     }
 
     override fun close() = out.close()
