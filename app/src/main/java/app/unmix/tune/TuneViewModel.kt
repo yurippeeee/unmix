@@ -40,6 +40,10 @@ data class TuneUiState(
     val durationMs: Long = 0,
     val message: String? = null,
     val live: LiveUi? = null,
+    val hasAccomp: Boolean = false,       // 伴奏（ギターなど）がある＝弾き語りを分離したもの
+    val withAccomp: Boolean = true,       // 伴奏と合わせて聴く
+    val vocalGainDb: Float = 0f,
+    val lastRecordingAvailable: Boolean = false,
 )
 
 class TuneViewModel(app: Application) : AndroidViewModel(app) {
@@ -53,11 +57,14 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
     init {
         val f0 = engine.loadF0()
         if (f0 != null) {
-            _state.update { it.copy(sourceName = engine.sourceName, f0 = f0, hasTuned = engine.tunedWav.exists()) }
+            _state.update {
+                it.copy(sourceName = engine.sourceName, f0 = f0, hasTuned = engine.tunedWav.exists(), hasAccomp = engine.accompWav.exists())
+            }
             updatePreview()
             rebuildPlayer()
         }
         refreshVocals()
+        _state.update { it.copy(lastRecordingAvailable = engine.lastRecording.exists()) }
     }
 
     fun refreshVocals() {
@@ -69,7 +76,58 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         val ctx = getApplication<Application>()
         val dir = SeparationWorker.resultDir(ctx)
         val src = File(dir, SeparationWorker.SOURCE_NAME_FILE).takeIf { it.exists() }?.readText() ?: "曲"
-        loadSource { engine.useWav(File(dir, Stem.VOCALS.fileName), "$src（分離したボーカル）") }
+        val others = Stem.entries.filter { it != Stem.VOCALS }.map { File(dir, it.fileName) }.filter { it.exists() }
+        loadSource { engine.useSeparated(File(dir, Stem.VOCALS.fileName), others, "$src（分離したボーカル）") }
+    }
+
+    // ---- 弾き語りを分離してから補正 ----
+
+    private val workManager = androidx.work.WorkManager.getInstance(app)
+
+    fun separateFile(uri: Uri) {
+        val ctx = getApplication<Application>()
+        runCatching { ctx.contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        val name = ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { c -> if (c.moveToFirst()) c.getString(0) else null } ?: "弾き語り"
+        separate(uri, name)
+    }
+
+    fun separateLastRecording() {
+        if (!engine.lastRecording.exists()) return
+        val input = File(engine.dir, "separation_input.wav")
+        engine.lastRecording.copyTo(input, overwrite = true)
+        separate(Uri.fromFile(input), engine.lastRecordingName ?: "録音")
+    }
+
+    private fun separate(uri: Uri, name: String) {
+        pause()
+        val req = androidx.work.OneTimeWorkRequestBuilder<SeparationWorker>()
+            .setInputData(androidx.work.workDataOf(SeparationWorker.KEY_URI to uri.toString(), SeparationWorker.KEY_NAME to name))
+            .build()
+        workManager.enqueueUniqueWork(SeparationWorker.UNIQUE_NAME, androidx.work.ExistingWorkPolicy.REPLACE, req)
+        _state.update { it.copy(busy = "声とギターを分離中", progress = 0) }
+        viewModelScope.launch {
+            var handled = false
+            workManager.getWorkInfoByIdFlow(req.id).collect { info ->
+                if (info == null || handled) return@collect
+                if (info.state.isFinished) handled = true
+                when (info.state) {
+                    androidx.work.WorkInfo.State.RUNNING -> {
+                        val phase = info.progress.getString(SeparationWorker.KEY_PHASE) ?: "分離中"
+                        _state.update { it.copy(busy = "声とギターを分離中（$phase）", progress = info.progress.getInt(SeparationWorker.KEY_PROGRESS, 0)) }
+                    }
+                    androidx.work.WorkInfo.State.SUCCEEDED -> {
+                        refreshVocals()
+                        useSeparatedVocals()
+                    }
+                    androidx.work.WorkInfo.State.FAILED, androidx.work.WorkInfo.State.CANCELLED -> {
+                        val err = info.outputData.getString(SeparationWorker.KEY_ERROR)
+                        _state.update { it.copy(busy = null, message = "分離できませんでした" + (err?.let { e -> ": $e" } ?: "")) }
+                    }
+                    else -> {}
+                }
+            }
+        }
     }
 
     fun useFile(uri: Uri) {
@@ -81,7 +139,7 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun loadSource(prepare: () -> Unit) {
         releasePlayer()
-        _state.update { it.copy(busy = "読み込み中", progress = 0, f0 = null, ratios = null, hasTuned = false, tunedParams = null) }
+        _state.update { it.copy(busy = "読み込み中", progress = 0, f0 = null, ratios = null, hasTuned = false, tunedParams = null, hasAccomp = false) }
         viewModelScope.launch {
             val ok = withContext(Dispatchers.Default) {
                 runCatching {
@@ -90,7 +148,7 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             ok.onSuccess { f0 ->
-                _state.update { it.copy(busy = null, sourceName = engine.sourceName, f0 = f0) }
+                _state.update { it.copy(busy = null, sourceName = engine.sourceName, f0 = f0, hasAccomp = engine.accompWav.exists()) }
                 updatePreview()
                 rebuildPlayer()
             }.onFailure { e ->
@@ -146,6 +204,8 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         if (wasRecording) {
             if (frames < SAMPLE_RATE / 2) { showMessage("録音が短すぎます"); return }
             val name = "録音 " + java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date())
+            runCatching { engine.keepRecording(recFile, name) }
+            _state.update { it.copy(lastRecordingAvailable = true) }
             loadSource { engine.useWav(recFile, name) }
         }
     }
@@ -180,10 +240,15 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---- 再生（補正前 / 補正後を切り替え） ----
 
+    private var tunedIdx = -1
+    private var accompIdx = -1
+
     private fun rebuildPlayer() {
         releasePlayer()
         if (!engine.sourceWav.exists()) return
-        val files = listOf(engine.sourceWav) + listOfNotNull(engine.tunedWav.takeIf { _state.value.hasTuned && it.exists() })
+        val files = mutableListOf(engine.sourceWav)
+        tunedIdx = if (_state.value.hasTuned && engine.tunedWav.exists()) { files += engine.tunedWav; files.size - 1 } else -1
+        accompIdx = if (engine.accompWav.exists()) { files += engine.accompWav; files.size - 1 } else -1
         val p = runCatching { StemPlayer(files) }.getOrNull() ?: return
         p.onEnded = { _state.update { s -> s.copy(isPlaying = false, positionMs = 0) } }
         player = p
@@ -193,11 +258,43 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun applyAb() {
         val p = player ?: return
-        val tunedAvailable = _state.value.hasTuned
-        val tuned = _state.value.listenTuned && tunedAvailable
+        val s = _state.value
+        val tuned = s.listenTuned && tunedIdx >= 0
+        val g = Math.pow(10.0, s.vocalGainDb / 20.0).toFloat()
+        val accompOn = accompIdx >= 0 && s.withAccomp
         p.setMuted(0, tuned)
-        if (tunedAvailable) p.setMuted(1, !tuned)
+        p.setGain(0, if (accompOn) g else 1f)
+        if (tunedIdx >= 0) { p.setMuted(tunedIdx, !tuned); p.setGain(tunedIdx, if (accompOn) g else 1f) }
+        if (accompIdx >= 0) p.setMuted(accompIdx, !s.withAccomp)
     }
+
+    fun setWithAccomp(on: Boolean) {
+        _state.update { it.copy(withAccomp = on) }
+        applyAb()
+    }
+
+    fun setVocalGain(db: Float) {
+        _state.update { it.copy(vocalGainDb = db) }
+        applyAb()
+    }
+
+    fun saveMix(uri: Uri) = viewModelScope.launch {
+        _state.update { it.copy(busy = "ミックスを書き出し中", progress = 0) }
+        val ok = withContext(Dispatchers.IO) {
+            runCatching {
+                val tmp = File(getApplication<Application>().cacheDir, "mix.wav")
+                engine.renderMix(tmp, Math.pow(10.0, _state.value.vocalGainDb / 20.0).toFloat())
+                getApplication<Application>().contentResolver.openOutputStream(uri)!!.use { out ->
+                    tmp.inputStream().use { it.copyTo(out) }
+                }
+                tmp.delete()
+            }.isSuccess
+        }
+        _state.update { it.copy(busy = null, message = if (ok) "ミックスを保存しました" else "保存に失敗しました") }
+    }
+
+    fun suggestedMixName(): String =
+        (_state.value.sourceName?.substringBeforeLast('.')?.substringBefore('（') ?: "song") + "_mix.wav"
 
     fun setListenTuned(tuned: Boolean) {
         _state.update { it.copy(listenTuned = tuned) }

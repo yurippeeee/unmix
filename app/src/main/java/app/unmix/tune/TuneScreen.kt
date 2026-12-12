@@ -31,6 +31,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -69,6 +70,8 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
         s.message?.let { snackbar.showSnackbar(it); vm.clearMessage() }
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::useFile) }
+    val pickSeparate = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::separateFile) }
+    val saveMix = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { it?.let(vm::saveMix) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { it?.let(vm::saveTo) }
     val busy = s.busy != null
     val ctx = LocalContext.current
@@ -96,6 +99,17 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                 OutlinedButton(onClick = { pick.launch(AUDIO_TYPES) }, enabled = !busy) { Text("ファイルを選ぶ") }
                 OutlinedButton(onClick = vm::useSeparatedVocals, enabled = !busy && s.vocalsAvailable) {
                     Text("分離したボーカル")
+                }
+            }
+            Text("弾き語り：声とギターを分離 → 声だけ補正 → ギターと合わせて保存", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(onClick = { pickSeparate.launch(AUDIO_TYPES) }, enabled = !busy && s.live == null) {
+                    Text("弾き語りファイルを分離")
+                }
+                if (s.lastRecordingAvailable) {
+                    OutlinedButton(onClick = vm::separateLastRecording, enabled = !busy && s.live == null) {
+                        Text("最後の録音を分離")
+                    }
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -203,9 +217,23 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                 "灰色: 元の音程　色つき: 補正後（今の設定のプレビュー）　横線: 音階の音",
                 style = MaterialTheme.typography.bodySmall,
             )
+            if (s.hasAccomp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("伴奏（ギター）と合わせて聴く", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = s.withAccomp, onCheckedChange = vm::setWithAccomp)
+                }
+                Text(
+                    "ボーカルの音量: ${if (s.vocalGainDb >= 0) "+" else ""}${"%.1f".format(s.vocalGainDb)}dB",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Slider(value = s.vocalGainDb, onValueChange = vm::setVocalGain, valueRange = -12f..6f)
+                Button(onClick = { saveMix.launch(vm.suggestedMixName()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    Text("ギターと合わせて保存（WAV）")
+                }
+            }
             if (s.hasTuned) {
                 OutlinedButton(onClick = { save.launch(vm.suggestedName()) }, modifier = Modifier.fillMaxWidth()) {
-                    Text("補正後を保存（WAV）")
+                    Text("ボーカルだけ保存（WAV）")
                 }
             }
         }

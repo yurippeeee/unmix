@@ -18,10 +18,21 @@ class TuneEngine(context: Context) {
     val dir = File(ctx.filesDir, "tune").apply { mkdirs() }
     val sourceWav = File(dir, "source.wav")
     val tunedWav = File(dir, "tuned.wav")
+    /** 伴奏（分離結果のボーカル以外を足したもの）。弾き語りのギターなど */
+    val accompWav = File(dir, "accomp.wav")
+    /** 最後に録音したもの（弾き語りとして分離し直せるように残す） */
+    val lastRecording = File(dir, "last_recording.wav")
     private val f0File = File(dir, "f0.bin")
     private val nameFile = File(dir, "name.txt")
 
     val sourceName: String? get() = nameFile.takeIf { it.exists() }?.readText()
+    private val lastRecordingNameFile = File(dir, "last_recording.txt")
+    val lastRecordingName: String? get() = lastRecordingNameFile.takeIf { it.exists() }?.readText()
+
+    fun keepRecording(wav: File, name: String) {
+        wav.copyTo(lastRecording, overwrite = true)
+        lastRecordingNameFile.writeText(name)
+    }
 
     /** 分離結果のボーカル（WAV）を補正元にする */
     fun useWav(wav: File, name: String) {
@@ -55,8 +66,54 @@ class TuneEngine(context: Context) {
         }
     }
 
+    /** 分離結果のボーカルを補正元にし、それ以外のパートを足して伴奏を作る */
+    fun useSeparated(vocals: File, others: List<File>, name: String) {
+        clear()
+        vocals.copyTo(sourceWav, overwrite = true)
+        if (others.isNotEmpty()) mixWavs(others.map { it to 1f }, accompWav, clip = false)
+        nameFile.writeText(name)
+    }
+
+    /** ボーカル（補正後があればそれ）と伴奏を合わせて out に書き出す */
+    fun renderMix(out: File, vocalGain: Float) {
+        val vocal = if (tunedWav.exists()) tunedWav else sourceWav
+        mixWavs(listOf(vocal to vocalGain, accompWav to 1f), out, clip = true)
+    }
+
+    /** WavWriter 形式の WAV を音量をかけて足し合わせる（長さは一番短いものに合わせる） */
+    private fun mixWavs(inputs: List<Pair<File, Float>>, out: File, clip: Boolean) {
+        val rafs = inputs.map { RandomAccessFile(it.first, "r") }
+        try {
+            val frames = rafs.minOf { (it.length() - WavWriter.HEADER_SIZE) / 4 }
+            val n = 1 shl 15
+            val bb = ByteBuffer.allocate(n * 4).order(ByteOrder.LITTLE_ENDIAN)
+            val l = FloatArray(n)
+            val r = FloatArray(n)
+            WavWriter(out).use { w ->
+                var pos = 0L
+                while (pos < frames) {
+                    val c = minOf(n.toLong(), frames - pos).toInt()
+                    l.fill(0f, 0, c); r.fill(0f, 0, c)
+                    for ((k, raf) in rafs.withIndex()) {
+                        val g = inputs[k].second / 32768f
+                        bb.clear(); bb.limit(c * 4)
+                        raf.channel.read(bb, WavWriter.HEADER_SIZE + pos * 4)
+                        bb.flip()
+                        val sb = bb.asShortBuffer()
+                        for (i in 0 until c) { l[i] += sb.get(2 * i) * g; r[i] += sb.get(2 * i + 1) * g }
+                    }
+                    if (clip) for (i in 0 until c) { l[i] = softClip(l[i]); r[i] = softClip(r[i]) }
+                    w.write(l, r, c)
+                    pos += c
+                }
+            }
+        } finally {
+            rafs.forEach { it.close() }
+        }
+    }
+
     private fun clear() {
-        listOf(sourceWav, tunedWav, f0File, nameFile).forEach { it.delete() }
+        listOf(sourceWav, tunedWav, accompWav, f0File, nameFile).forEach { it.delete() }
     }
 
     /** 音程を解析（結果はキャッシュ） */

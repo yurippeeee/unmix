@@ -16,6 +16,7 @@ class StemPlayer(files: List<File>) {
     private val rafs = files.map { RandomAccessFile(it, "r") }
     val totalFrames: Long = rafs.minOf { (it.length() - WavWriter.HEADER_SIZE) / 4 }
     private val muted = BooleanArray(files.size)
+    private val gains = FloatArray(files.size) { 1f }
 
     @Volatile var positionFrames: Long = 0L
         private set
@@ -52,6 +53,11 @@ class StemPlayer(files: List<File>) {
     @Synchronized
     fun setMuted(index: Int, mute: Boolean) {
         muted[index] = mute
+    }
+
+    @Synchronized
+    fun setGain(index: Int, gain: Float) {
+        gains[index] = gain
     }
 
     fun play() {
@@ -96,6 +102,7 @@ class StemPlayer(files: List<File>) {
             }
             mix.fill(0f, 0, n * 2)
             val mutedNow = synchronized(this) { muted.copyOf() }
+            val gainsNow = synchronized(this) { gains.copyOf() }
             for ((s, raf) in rafs.withIndex()) {
                 if (mutedNow[s]) continue
                 raw.clear()
@@ -103,7 +110,8 @@ class StemPlayer(files: List<File>) {
                 raf.channel.read(raw, WavWriter.HEADER_SIZE + pos * 4)
                 raw.flip()
                 val sb = raw.asShortBuffer()
-                for (i in 0 until minOf(n * 2, sb.remaining())) mix[i] += sb.get(i) / 32768f
+                val g = gainsNow[s] / 32768f
+                for (i in 0 until minOf(n * 2, sb.remaining())) mix[i] += sb.get(i) * g
             }
             for (i in 0 until n * 2) mix[i] = mix[i].coerceIn(-1f, 1f)
             track.write(mix, 0, n * 2, AudioTrack.WRITE_BLOCKING)
