@@ -25,11 +25,12 @@ object PitchDetector {
     private const val WINDOW = 512
     private const val MIN_LAG = DS_RATE / 1000     // 1000Hz
     private const val MAX_LAG = DS_RATE / 65       // 65Hz
-    private const val MAX_CANDS = 8                // 実候補 + 1オクターブ上の仮候補
+    private const val MAX_CANDS = 5
     private const val REAL_CANDS = 5
-    private const val OCTAVE_UP_COST = 0.03f       // 仮候補（2倍の周波数）の追加コスト
+    private const val OCTAVE_DECISION_COST = 0.12f // オクターブの取り違えと判断した候補へのコスト
+    private val ODD_AUDIBLE = 10f.pow(-30f / 10f)  // 基音・3倍音が2倍・4倍音の -30dB 以上なら「鳴っている」
     private const val CAND_MAX_D = 0.5f            // これより悪い周期候補は捨てる
-    private const val JUMP_COST = 0.035f           // 1半音飛ぶごとのコスト
+    private const val JUMP_COST = 0.045f           // 1半音飛ぶごとのコスト
     private const val VOICING_COST = 0.15f         // 有声⇔無声の切り替えコスト
     private const val UNVOICED_COST = 0.3f         // 音量があるのに無声とみなすコスト
 
@@ -120,23 +121,39 @@ object PitchDetector {
             if (count >= REAL_CANDS) break
             hz[count] = allHz[k]; cost[count] = allCost[k] + bias(k); count++
         }
-        // 長い周期（低い候補）は、その約数の周期にも良い候補があれば少し不利にする（オクターブ下の誤り防止）
+        // 3倍の関係（5度・オクターブ上の5度の取り違え）：短い周期に良い候補があれば長い周期を少し不利に
         for (i in 0 until count) for (k in 0 until count) {
-            if (i == k) continue
-            val ratio = hz[k] / hz[i]
-            if ((abs(ratio - 2f) < 0.06f || abs(ratio - 3f) < 0.09f) && cost[k] < 0.25f) cost[i] += 0.05f
+            if (i != k && abs(hz[k] / hz[i] - 3f) < 0.09f && cost[k] < 0.25f) cost[i] += 0.05f
         }
-        val real = count
-        // 1オクターブ上の仮候補。張り上げた声では声帯の振動が1回おきに揺れて「半分の高さ」の周期しか
-        // 見えない瞬間がある（周期倍化）。仮候補を置いておくと、前後のつながりで元の高さのまま追える
-        for (i in 0 until real) {
-            val f2 = 2 * hz[i]
-            if (f2 > 1000f || count >= MAX_CANDS) continue
-            if ((0 until count).any { semis(hz[it], f2) < 0.5f }) continue
-            hz[count] = f2; cost[count] = cost[i] + OCTAVE_UP_COST; count++
+        // オクターブの関係（f と f/2）は、音の成分で決める。
+        // 張り上げた声は喉の響きが2倍音に重なって、2倍音だけが飛び抜けて強くなることがある。
+        // それでも基音・3倍音が聞こえる大きさで鳴っていれば、本当の周期は長いほう（低い音）。
+        // 逆に半分の高さの成分がほぼ無ければ、短い周期（高い音）が正しい。
+        for (hi in 0 until count) for (lo in 0 until count) {
+            if (hi == lo || abs(hz[hi] / hz[lo] - 2f) > 0.06f) continue
+            val f = hz[lo]
+            val odd = band(ds, start, f) + band(ds, start, 3 * f)
+            val even = band(ds, start, 2 * f) + band(ds, start, 4 * f)
+            if (even <= 0f) continue
+            if (odd > even * ODD_AUDIBLE) cost[hi] += OCTAVE_DECISION_COST else cost[lo] += OCTAVE_DECISION_COST
         }
         return count
     }
+
+    /** 周波数 f 付近の成分の強さ（ハン窓をかけた Goertzel） */
+    private fun band(ds: FloatArray, start: Int, f: Float): Float {
+        if (f >= DS_RATE / 2f * 0.95f) return 0f
+        val n = WINDOW + MAX_LAG
+        val c = (2 * cos(2.0 * PI * f / DS_RATE)).toFloat()
+        var s1 = 0f; var s2 = 0f
+        for (j in 0 until n) {
+            val s0 = ds[start + j] * hann[j] + c * s1 - s2
+            s2 = s1; s1 = s0
+        }
+        return (s1 * s1 + s2 * s2 - c * s1 * s2).coerceAtLeast(0f)
+    }
+
+    private val hann = FloatArray(WINDOW + MAX_LAG) { (0.5 - 0.5 * cos(2 * PI * it / (WINDOW + MAX_LAG))).toFloat() }
 
     private fun semis(a: Float, b: Float) = abs(12f * (ln(a / b) / ln(2f)))
 
@@ -202,8 +219,8 @@ object PitchDetector {
     }
 
     /**
-     * マイク入力用のリアルタイム版。44.1kHz のサンプルを少しずつ入れると、
-     * 10ms ごとに音程（Hz、無声なら 0）と音量を返す。直前の音程から飛ぶ候補は選びにくくする。
+     * マイク入力用のリアルタイム版。44.1kHz のサンプルを少しずつ入れると、10ms ごとに音程（Hz、無声なら 0）と音量を返す。
+     * 解析と同じ Viterbi を逐次で回し、LAG フレーム（80ms）先まで見てから決めるので、飛びが少ない。
      */
     class Live(private val gate: Float = 0.01f) {
         private val span = WINDOW + MAX_LAG
@@ -211,18 +228,22 @@ object PitchDetector {
         private val lin = FloatArray(span)
         private val d = FloatArray(MAX_LAG + 2)
         private val lp = AntiAlias()
-        private val hz = FloatArray(MAX_CANDS)
-        private val cost = FloatArray(MAX_CANDS)
         private var n = 0
         private var sinceHop = 0
         private var filled = 0
         private var w = 0
-        private var prevHz = 0f
-        private var disagree = 0
-        private val recent = FloatArray(3)
-        private var ri = 0
 
-        /** @param onFrame (hz, rms) が 10ms ごとに呼ばれる */
+        private val lag = 8
+        private val U = MAX_CANDS
+        private val hzRing = Array(lag + 1) { FloatArray(MAX_CANDS) }
+        private val nRing = IntArray(lag + 1)
+        private val rmsRing = FloatArray(lag + 1)
+        private val backRing = Array(lag + 1) { IntArray(MAX_CANDS + 1) }
+        private var score = FloatArray(MAX_CANDS + 1) { if (it == MAX_CANDS) 0f else Float.MAX_VALUE }
+        private var frame = 0
+        private val cost = FloatArray(MAX_CANDS)
+
+        /** @param onFrame (hz, rms) が 10ms ごとに呼ばれる（音程は 80ms 前のもの） */
         fun push(x: Float, onFrame: (Float, Float) -> Unit) {
             val y = lp.process(x)
             if (++n < DS) return
@@ -235,30 +256,48 @@ object PitchDetector {
             sinceHop -= HOP
             for (i in 0 until span) lin[i] = ring[(w + i) % span]
             var e = 0f
-            for (i in span - WINDOW until span) e += lin[i] * lin[i]
+            for (i in span / 2 - WINDOW / 2 until span / 2 + WINDOW / 2) e += lin[i] * lin[i]
             val rms = sqrt(e / WINDOW)
-            var out = 0f
-            if (rms >= gate) {
-                val c = candidates(lin, 0, d, hz, cost)
-                var best = -1
-                var bestV = UNVOICED_COST + if (prevHz > 0) VOICING_COST else 0f
-                for (k in 0 until c) {
-                    val v = cost[k] + if (prevHz > 0) JUMP_COST * semis(hz[k], prevHz) else VOICING_COST
-                    if (v < bestV) { bestV = v; best = k }
+
+            val slot = frame % (lag + 1)
+            val prevSlot = (frame + lag) % (lag + 1)
+            val hz = hzRing[slot]
+            val quiet = rms < gate
+            val c = if (quiet) 0 else candidates(lin, 0, d, hz, cost)
+            nRing[slot] = c
+            rmsRing[slot] = rms
+            val cur = FloatArray(MAX_CANDS + 1) { Float.MAX_VALUE }
+            for (s in 0..U) {
+                if (s < U && s >= c) continue
+                val em = if (s == U) (if (quiet) 0f else UNVOICED_COST) else cost[s]
+                var best = Float.MAX_VALUE
+                var arg = U
+                for (p in 0..U) {
+                    if (score[p] == Float.MAX_VALUE) continue
+                    val tr = when {
+                        s == U && p == U -> 0f
+                        s == U || p == U -> VOICING_COST
+                        else -> JUMP_COST * semis(hz[s], hzRing[prevSlot][p])
+                    }
+                    if (score[p] + tr < best) { best = score[p] + tr; arg = p }
                 }
-                if (best >= 0) out = hz[best]
-                // つながり優先で誤った高さに張り付かないよう、一番確かな候補と食い違う状態が続いたら乗り換える
-                var top = -1
-                for (k in 0 until c) if (top < 0 || cost[k] < cost[top]) top = k
-                if (top >= 0 && out > 0 && semis(hz[top], out) > 1f && cost[top] + 0.05f < cost[best]) {
-                    if (++disagree >= 5) { out = hz[top]; disagree = 0 }
-                } else disagree = 0
+                cur[s] = best + em
+                backRing[slot][s] = arg
             }
-            prevHz = out
-            // 直近3つの中央値でちらつきを抑える
-            recent[ri] = out; ri = (ri + 1) % 3
-            val voiced = recent.filter { it > 0 }.sorted()
-            onFrame(if (out == 0f || voiced.isEmpty()) out else voiced[voiced.size / 2], rms)
+            // 数値が大きくなりすぎないよう正規化
+            val mn = cur.filter { it != Float.MAX_VALUE }.minOrNull() ?: 0f
+            for (s in cur.indices) if (cur[s] != Float.MAX_VALUE) cur[s] -= mn
+            score = cur
+            frame++
+            if (frame <= lag) return
+            // 今の最良状態から lag フレーム戻った時点の音程を出す
+            var st = (0..U).minBy { score[it] }
+            var sl = slot
+            for (k in 0 until lag) {
+                st = backRing[sl][st]
+                sl = (sl + lag) % (lag + 1)
+            }
+            onFrame(if (st == U) 0f else hzRing[sl][st], rmsRing[sl])
         }
     }
 

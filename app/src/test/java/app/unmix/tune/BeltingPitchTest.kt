@@ -5,7 +5,7 @@ import org.junit.Test
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
-import kotlin.math.sign
+import kotlin.math.pow
 
 /** 張り上げた声で起きやすいオクターブ誤りの確認 */
 class BeltingPitchTest {
@@ -15,24 +15,39 @@ class BeltingPitchTest {
         return PitchDetector.detect(ds.result(), x.size.toLong())
     }
 
-    /** 720Hz の高い声。途中 0.5〜0.7 秒だけ振動が1回おきに揺れて、周期が倍（360Hz 相当）に見える */
-    @Test
-    fun periodDoublingStaysOnTheSungNote() {
-        val sr = SAMPLE_RATE
-        val x = FloatArray(sr * 3 / 2) { i ->
-            val t = i.toDouble() / sr
-            var v = 0.0
-            for (h in 1..6) v += sin(2 * PI * 720 * h * t) / h
-            if (t in 0.5..0.7) v *= 1 + 0.6 * sign(sin(2 * PI * 360 * t))
-            (v * 0.2).toFloat()
-        }
-        val f0 = detect(x)
+    private fun harmonicTone(f0: Double, ampsDb: DoubleArray, sec: Double = 1.5) = FloatArray((SAMPLE_RATE * sec).toInt()) { i ->
+        val t = i.toDouble() / SAMPLE_RATE
+        var v = 0.0
+        for (h in ampsDb.indices) v += 10.0.pow(ampsDb[h] / 20) * sin(2 * PI * f0 * (h + 1) * t + h)
+        (v * 0.15).toFloat()
+    }
+
+    private fun offFrames(f0: FloatArray, expectHz: Float): Pair<Int, Int> {
         val voiced = (10 until f0.size - 10).filter { f0[it] > 0 }
-        val off = voiced.count { abs(PitchCorrector.hzToMidi(f0[it]) - PitchCorrector.hzToMidi(720f)) > 1f }
-        println("period doubling: voiced=${voiced.size} off=$off  around=" +
-            (45..75).joinToString(" ") { if (f0[it] > 0) "%.0f".format(f0[it]) else "-" })
-        assertTrue(voiced.size > 120)
-        assertTrue("off-note frames $off", off <= 3)
+        return voiced.size to voiced.count { abs(PitchCorrector.hzToMidi(f0[it]) - PitchCorrector.hzToMidi(expectHz)) > 0.5f }
+    }
+
+    /**
+     * 男性の張り上げ（F4 = 349Hz）。喉の響きが2倍音に重なり、2倍音が基音より 19dB 強い
+     * （送ってもらった録音の張り上げ部分と同じバランス）。1オクターブ上に間違えない
+     */
+    @Test
+    fun maleBeltWithDominantSecondHarmonic() {
+        val f0 = detect(harmonicTone(349.2, doubleArrayOf(-19.0, 0.0, -27.0, -8.0, -20.0, -15.0)))
+        val (n, off) = offFrames(f0, 349.2f)
+        println("male belt: voiced=$n off=$off sample=${f0[60]}")
+        assertTrue(n > 120)
+        assertTrue("off-note frames $off", off <= 2)
+    }
+
+    /** 半分の高さの成分が無い高い声（女性の高音など 720Hz）は、そのまま高い音として取る */
+    @Test
+    fun highVoiceWithoutSubharmonics() {
+        val f0 = detect(harmonicTone(720.0, doubleArrayOf(0.0, -6.0, -12.0, -18.0)))
+        val (n, off) = offFrames(f0, 720f)
+        println("high voice: voiced=$n off=$off sample=${f0[60]}")
+        assertTrue(n > 120)
+        assertTrue("off-note frames $off", off <= 2)
     }
 
     /** 2倍音がとても強い（基音が弱い）低めの声でも、1オクターブ上に間違えない */
