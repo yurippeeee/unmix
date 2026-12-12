@@ -45,14 +45,19 @@ import app.unmix.tune.TuneContent
 import app.unmix.tune.TuneViewModel
 import app.unmix.video.VideoContent
 import app.unmix.video.VideoViewModel
+import app.unmix.split.SplitContent
+import app.unmix.split.SplitViewModel
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel, requestNotificationPermission: () -> Unit) {
+fun MainScreen(
+    vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel, splitVm: SplitViewModel,
+    requestNotificationPermission: () -> Unit,
+) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val state by vm.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -72,10 +77,18 @@ fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel
         topBar = {
             Column {
                 TopAppBar(title = { Text("Unmix") })
-                TabRow(selectedTabIndex = tab) {
-                    Tab(selected = tab == 0, onClick = { tab = 0; tuneVm.pause(); videoVm.openCamera(false) }, text = { Text("音源分離") })
-                    Tab(selected = tab == 1, onClick = { tab = 1; vm.pause(); videoVm.openCamera(false) }, text = { Text("ピッチ補正") })
-                    Tab(selected = tab == 2, onClick = { tab = 2; vm.pause(); tuneVm.pause() }, text = { Text("動画") })
+                val select = { t: Int ->
+                    tab = t
+                    if (t != 0) vm.pause()
+                    if (t != 1) tuneVm.pause()
+                    if (t != 2) videoVm.openCamera(false)
+                    if (t != 3) splitVm.pause()
+                }
+                ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
+                    Tab(selected = tab == 0, onClick = { select(0) }, text = { Text("音源分離") })
+                    Tab(selected = tab == 1, onClick = { select(1) }, text = { Text("ピッチ補正") })
+                    Tab(selected = tab == 2, onClick = { select(2) }, text = { Text("動画") })
+                    Tab(selected = tab == 3, onClick = { select(3) }, text = { Text("分割") })
                 }
             }
         },
@@ -95,6 +108,10 @@ fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel
             }
             if (tab == 2) {
                 VideoContent(videoVm, snackbar)
+                return@Column
+            }
+            if (tab == 3) {
+                SplitContent(splitVm, snackbar)
                 return@Column
             }
             Card(Modifier.fillMaxWidth()) {

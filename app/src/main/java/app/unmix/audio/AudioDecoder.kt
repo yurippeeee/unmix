@@ -17,6 +17,29 @@ import java.nio.ByteOrder
 object AudioDecoder {
     const val TARGET_RATE = 44100
 
+    /** 音声ファイルを 44.1kHz・16bitステレオの WAV（WavWriter 形式）にする */
+    fun decodeToWav(context: Context, uri: Uri, wav: File, onProgress: (Float) -> Unit) {
+        val raw = File(context.cacheDir, "decode_${System.nanoTime()}.f32")
+        try {
+            decodeToRawFile(context, uri, raw, { false }, onProgress)
+            RawStereoReader(raw).use { reader ->
+                WavWriter(wav).use { w ->
+                    val n = 1 shl 16
+                    val l = FloatArray(n)
+                    val r = FloatArray(n)
+                    var pos = 0L
+                    while (pos < reader.frames) {
+                        reader.read(pos, l, r)
+                        w.write(l, r, minOf(n.toLong(), reader.frames - pos).toInt())
+                        pos += n
+                    }
+                }
+            }
+        } finally {
+            raw.delete()
+        }
+    }
+
     /** @return 書き出したフレーム数 */
     fun decodeToRawFile(
         context: Context,

@@ -44,26 +44,8 @@ class TuneEngine(context: Context, dirName: String = "tune") {
     /** 端末の音声ファイルを補正元にする */
     fun useUri(uri: Uri, name: String, onProgress: (Float) -> Unit) {
         clear()
-        val raw = File(ctx.cacheDir, "tune_input.f32")
-        try {
-            AudioDecoder.decodeToRawFile(ctx, uri, raw, { false }, onProgress)
-            RawStereoReader(raw).use { reader ->
-                WavWriter(sourceWav).use { w ->
-                    val n = 1 shl 16
-                    val l = FloatArray(n)
-                    val r = FloatArray(n)
-                    var pos = 0L
-                    while (pos < reader.frames) {
-                        reader.read(pos, l, r)
-                        w.write(l, r, minOf(n.toLong(), reader.frames - pos).toInt())
-                        pos += n
-                    }
-                }
-            }
-            nameFile.writeText(name)
-        } finally {
-            raw.delete()
-        }
+        AudioDecoder.decodeToWav(ctx, uri, sourceWav, onProgress)
+        nameFile.writeText(name)
     }
 
     /** 分離結果のボーカルを補正元にし、それ以外のパートを足して伴奏を作る */
