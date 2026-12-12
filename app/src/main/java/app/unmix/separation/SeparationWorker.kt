@@ -29,7 +29,9 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         runCatching { setForeground(foregroundInfo(0, "準備中")) }
 
         val workDir = File(ctx.cacheDir, "work").apply { deleteRecursively(); mkdirs() }
-        val tmpOut = File(ctx.filesDir, "result_tmp").apply { deleteRecursively(); mkdirs() }
+        val outName = inputData.getString(KEY_OUT_DIR) ?: DEFAULT_OUT_DIR
+        val outDir = File(ctx.filesDir, outName)
+        val tmpOut = File(ctx.filesDir, "${outName}_tmp").apply { deleteRecursively(); mkdirs() }
         try {
             val raw = File(workDir, "input.f32")
             // 0〜10%: デコード / 10〜100%: 分離
@@ -46,8 +48,8 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
             runCatching {
                 ChordStore.analyzeAndSave(tmpOut) { report(95f + it * 5f, "コード解析中") }
             }
-            resultDir(ctx).deleteRecursively()
-            if (!tmpOut.renameTo(resultDir(ctx))) error("結果の保存に失敗しました")
+            outDir.deleteRecursively()
+            if (!tmpOut.renameTo(outDir)) error("結果の保存に失敗しました")
             Result.success()
         } catch (e: InterruptedException) {
             tmpOut.deleteRecursively()
@@ -90,6 +92,8 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
 
     companion object {
         const val UNIQUE_NAME = "separation"
+        const val KEY_OUT_DIR = "out_dir"
+        private const val DEFAULT_OUT_DIR = "result"
         const val KEY_URI = "uri"
         const val KEY_NAME = "name"
         const val KEY_PROGRESS = "progress"
@@ -100,6 +104,6 @@ class SeparationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         private const val CHANNEL_ID = "separation"
         private const val NOTIFICATION_ID = 1001
 
-        fun resultDir(context: Context) = File(context.filesDir, "result")
+        fun resultDir(context: Context) = File(context.filesDir, DEFAULT_OUT_DIR)
     }
 }

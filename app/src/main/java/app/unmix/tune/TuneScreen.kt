@@ -156,27 +156,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                 Text("自然", style = MaterialTheme.typography.bodySmall)
             }
 
-            // リバーブ
-            Text("リバーブ", style = MaterialTheme.typography.titleSmall)
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                for (pr in ReverbPreset.entries) {
-                    FilterChip(
-                        selected = s.reverb.preset == pr,
-                        onClick = { vm.setReverb(s.reverb.copy(preset = pr)) },
-                        label = { Text(pr.label) },
-                    )
-                }
-            }
-            if (s.reverb.preset != ReverbPreset.NONE) {
-                Text("量: ${(s.reverb.mix * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium)
-                Slider(value = s.reverb.mix, onValueChange = { vm.setReverb(s.reverb.copy(mix = it)) })
-                Text("長さ", style = MaterialTheme.typography.bodyMedium)
-                Slider(value = s.reverb.length, onValueChange = { vm.setReverb(s.reverb.copy(length = it)) })
-                Row {
-                    Text("短い", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
-                    Text("長い", style = MaterialTheme.typography.bodySmall)
-                }
-            }
+            ReverbControls(s.reverb, vm::setReverb)
 
             val changed = s.hasTuned && (s.tunedParams != s.params || s.tunedReverb != s.reverb)
             Button(onClick = vm::render, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
@@ -241,7 +221,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
 }
 
 @Composable
-private fun KeySelector(params: TuneParams, onChange: (TuneParams) -> Unit) {
+internal fun KeySelector(params: TuneParams, onChange: (TuneParams) -> Unit) {
     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("キー")
         var open by remember { mutableStateOf(false) }
@@ -255,6 +235,26 @@ private fun KeySelector(params: TuneParams, onChange: (TuneParams) -> Unit) {
         }
         for (sc in Scale.entries) {
             FilterChip(selected = params.scale == sc, onClick = { onChange(params.copy(scale = sc)) }, label = { Text(sc.label) })
+        }
+    }
+}
+
+@Composable
+internal fun ReverbControls(reverb: ReverbParams, onChange: (ReverbParams) -> Unit) {
+    Text("リバーブ", style = MaterialTheme.typography.titleSmall)
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (pr in ReverbPreset.entries) {
+            FilterChip(selected = reverb.preset == pr, onClick = { onChange(reverb.copy(preset = pr)) }, label = { Text(pr.label) })
+        }
+    }
+    if (reverb.preset != ReverbPreset.NONE) {
+        Text("量: ${(reverb.mix * 100).toInt()}%", style = MaterialTheme.typography.bodyMedium)
+        Slider(value = reverb.mix, onValueChange = { onChange(reverb.copy(mix = it)) })
+        Text("長さ", style = MaterialTheme.typography.bodyMedium)
+        Slider(value = reverb.length, onValueChange = { onChange(reverb.copy(length = it)) })
+        Row {
+            Text("短い", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            Text("長い", style = MaterialTheme.typography.bodySmall)
         }
     }
 }
@@ -311,7 +311,7 @@ private fun LiveCard(live: LiveUi, params: TuneParams, vm: TuneViewModel) {
 }
 
 @Composable
-private fun CentsMeter(cents: Float?, inKey: Boolean, modifier: Modifier) {
+internal fun CentsMeter(cents: Float?, inKey: Boolean, modifier: Modifier) {
     val line = MaterialTheme.colorScheme.outline
     val zone = Color(0x332E7D32)
     val needle = if (!inKey) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary

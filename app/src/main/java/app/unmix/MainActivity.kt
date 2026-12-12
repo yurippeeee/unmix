@@ -20,10 +20,12 @@ import androidx.core.content.ContextCompat
 import app.unmix.ui.MainScreen
 import app.unmix.ui.MainViewModel
 import app.unmix.tune.TuneViewModel
+import app.unmix.video.VideoViewModel
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
     private val tuneVm: TuneViewModel by viewModels()
+    private val videoVm: VideoViewModel by viewModels()
     private val notificationPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -38,7 +40,7 @@ class MainActivity : ComponentActivity() {
                 else -> lightColorScheme()
             }
             MaterialTheme(colorScheme = colors) {
-                MainScreen(vm, tuneVm, ::requestNotificationPermission)
+                MainScreen(vm, tuneVm, videoVm, ::requestNotificationPermission)
             }
         }
     }

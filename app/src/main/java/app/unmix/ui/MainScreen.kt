@@ -43,6 +43,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.unmix.separation.Stem
 import app.unmix.tune.TuneContent
 import app.unmix.tune.TuneViewModel
+import app.unmix.video.VideoContent
+import app.unmix.video.VideoViewModel
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.runtime.mutableIntStateOf
@@ -50,7 +52,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, requestNotificationPermission: () -> Unit) {
+fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel, requestNotificationPermission: () -> Unit) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
     val state by vm.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
@@ -71,8 +73,9 @@ fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, requestNotificationPerm
             Column {
                 TopAppBar(title = { Text("Unmix") })
                 TabRow(selectedTabIndex = tab) {
-                    Tab(selected = tab == 0, onClick = { tab = 0; tuneVm.pause() }, text = { Text("音源分離") })
-                    Tab(selected = tab == 1, onClick = { tab = 1; vm.pause() }, text = { Text("ピッチ補正") })
+                    Tab(selected = tab == 0, onClick = { tab = 0; tuneVm.pause(); videoVm.openCamera(false) }, text = { Text("音源分離") })
+                    Tab(selected = tab == 1, onClick = { tab = 1; vm.pause(); videoVm.openCamera(false) }, text = { Text("ピッチ補正") })
+                    Tab(selected = tab == 2, onClick = { tab = 2; vm.pause(); tuneVm.pause() }, text = { Text("動画") })
                 }
             }
         },
@@ -88,6 +91,10 @@ fun MainScreen(vm: MainViewModel, tuneVm: TuneViewModel, requestNotificationPerm
         ) {
             if (tab == 1) {
                 TuneContent(tuneVm, snackbar)
+                return@Column
+            }
+            if (tab == 2) {
+                VideoContent(videoVm, snackbar)
                 return@Column
             }
             Card(Modifier.fillMaxWidth()) {

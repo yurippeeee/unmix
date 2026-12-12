@@ -13,9 +13,9 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 /** ピッチ補正のファイル操作（filesDir/tune に置く） */
-class TuneEngine(context: Context) {
+class TuneEngine(context: Context, dirName: String = "tune") {
     private val ctx = context.applicationContext
-    val dir = File(ctx.filesDir, "tune").apply { mkdirs() }
+    val dir = File(ctx.filesDir, dirName).apply { mkdirs() }
     val sourceWav = File(dir, "source.wav")
     val tunedWav = File(dir, "tuned.wav")
     /** 伴奏（分離結果のボーカル以外を足したもの）。弾き語りのギターなど */
