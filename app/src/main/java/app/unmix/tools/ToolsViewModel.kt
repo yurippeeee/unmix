@@ -58,6 +58,7 @@ data class ToolsUiState(
     val scale: MusicScale = MusicScale.MAJOR,
     val labelMode: LabelMode = LabelMode.NOTE,
     val lastPressed: Int = -1,       // 最後にタップした音（MIDI）
+    val tuning: List<Int> = GuitarTuning.STANDARD.midis.toList(),   // 1弦→6弦
 )
 
 class ToolsViewModel(app: Application) : AndroidViewModel(app) {
@@ -383,6 +384,15 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
     fun setKey(root: Int) = _state.update { it.copy(keyRoot = Math.floorMod(root, 12)) }
     fun setScale(sc: MusicScale) = _state.update { it.copy(scale = sc) }
     fun setLabelMode(m: LabelMode) = _state.update { it.copy(labelMode = m) }
+
+    fun setTuning(t: GuitarTuning) = _state.update { it.copy(tuning = t.midis.toList()) }
+
+    /** string 弦（0 = 1弦）を semis 半音上げ下げ */
+    fun shiftString(string: Int, semis: Int) = _state.update {
+        val t = it.tuning.toMutableList()
+        t[string] = (t[string] + semis).coerceIn(28, 76)
+        it.copy(tuning = t)
+    }
 
     fun playNote(midi: Int, kind: NoteSynth.Kind) {
         startSynth()

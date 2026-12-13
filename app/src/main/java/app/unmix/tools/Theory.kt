@@ -55,7 +55,27 @@ object Theory {
     /** ギター標準チューニングの開放弦（1弦→6弦の MIDI） */
     val GUITAR_OPEN = intArrayOf(64, 59, 55, 50, 45, 40)
 
-    fun fretMidi(string: Int, fret: Int) = GUITAR_OPEN[string] + fret
+    fun fretMidi(string: Int, fret: Int, tuning: IntArray = GUITAR_OPEN) = tuning[string] + fret
+
+    /** 開放弦の音名（チューニング表示用。下げたチューニングは ♭ で書く） */
+    fun openName(midi: Int, preferFlats: Boolean): String =
+        (if (preferFlats) FLATS else SHARPS)[Math.floorMod(midi, 12)]
+}
+
+/** ギターのチューニング（1弦→6弦の MIDI） */
+enum class GuitarTuning(val label: String, val midis: IntArray) {
+    STANDARD("標準", intArrayOf(64, 59, 55, 50, 45, 40)),
+    HALF_DOWN("半音下げ", intArrayOf(63, 58, 54, 49, 44, 39)),
+    WHOLE_DOWN("全音下げ", intArrayOf(62, 57, 53, 48, 43, 38)),
+    DROP_D("ドロップD", intArrayOf(64, 59, 55, 50, 45, 38)),
+    HALF_DOWN_DROP("半音下げドロップD♭", intArrayOf(63, 58, 54, 49, 44, 37)),
+    DADGAD("DADGAD", intArrayOf(62, 57, 55, 50, 45, 38)),
+    OPEN_G("オープンG", intArrayOf(62, 59, 55, 50, 43, 38)),
+    OPEN_D("オープンD", intArrayOf(62, 57, 54, 50, 45, 38));
+
+    companion object {
+        fun match(t: IntArray): GuitarTuning? = entries.firstOrNull { it.midis.contentEquals(t) }
+    }
 }
 
 /**
@@ -78,7 +98,8 @@ class NoteSynth(private val sampleRate: Int = 44100) {
             val amps = doubleArrayOf(1.0, 0.5, 0.25, 0.12, 0.06)
             for (h in amps.indices) v += amps[h] * exp(-time * (h + 1) * 0.8) * sin(2 * PI * f * (h + 1) * time)
             t++
-            if (env < 0.0005) done = true
+            // 立ち上がり中（env が 0 から増えている間）は止めない
+            if (t > 200 && env < 0.0005) done = true
             return (v * env * 0.25).toFloat()
         }
     }

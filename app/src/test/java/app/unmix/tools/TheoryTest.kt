@@ -30,16 +30,31 @@ class TheoryTest {
         assertEquals(76, Theory.fretMidi(0, 12))  // 1弦12フレット E5
     }
 
+    /** 実機と同じく 256 サンプルずつ作っても、音がちゃんと続いてから消える */
     @Test
     fun synthMakesSoundAndStops() {
         val s = NoteSynth()
-        val buf = FloatArray(44100)
+        val buf = FloatArray(256)
         for (kind in NoteSynth.Kind.entries) {
             s.trigger(60, kind)
-            s.render(buf, buf.size)
-            assertTrue("$kind audible", buf.take(4410).maxOf { abs(it) } > 0.05f)
-            repeat(6) { s.render(buf, buf.size) }
+            var loudAfterHalfSec = 0f
+            for (block in 0 until 44100 * 8 / 256) {
+                s.render(buf, buf.size)
+                val t = block * 256 / 44100f
+                if (t in 0.5f..0.6f) loudAfterHalfSec = maxOf(loudAfterHalfSec, buf.maxOf { abs(it) })
+            }
+            println("$kind level at 0.5s = $loudAfterHalfSec")
+            assertTrue("$kind still sounding at 0.5s", loudAfterHalfSec > 0.02f)
             assertEquals("$kind finished", 0, s.active)
         }
+    }
+
+    @Test
+    fun tunings() {
+        val half = GuitarTuning.HALF_DOWN.midis
+        assertEquals(39, Theory.fretMidi(5, 0, half))            // 6弦開放 E♭2
+        assertEquals("E♭", Theory.openName(half[5], true))
+        assertEquals(38, Theory.fretMidi(5, 0, GuitarTuning.DROP_D.midis))
+        assertEquals(GuitarTuning.HALF_DOWN, GuitarTuning.match(intArrayOf(63, 58, 54, 49, 44, 39)))
     }
 }

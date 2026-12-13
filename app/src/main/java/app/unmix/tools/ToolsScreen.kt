@@ -121,10 +121,13 @@ private fun TunerCard(s: ToolsUiState, vm: ToolsViewModel, startMic: () -> Unit)
             )
             TunerMeter(note?.cents, color, Modifier.fillMaxWidth().height(70.dp))
             // ギターの開放弦
+            val tuning = s.tuning
+            val flats = tuningUsesFlats(tuning)
+            val nearest = note?.let { n -> tuning.minBy { abs(it - n.midi) }.takeIf { abs(it - n.midi) <= 2 } }
+            Text("ギター（" + (GuitarTuning.match(tuning.toIntArray())?.label ?: "カスタム") + "・指板で変更）", style = MaterialTheme.typography.bodySmall)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                val nearest = note?.let { n -> TunerNote.GUITAR.minBy { abs(it.first - n.midi) }.takeIf { abs(it.first - n.midi) <= 2 } }
-                for ((midi, label) in TunerNote.GUITAR) {
-                    FilterChip(selected = nearest?.first == midi, onClick = {}, label = { Text(label.takeLast(1) + " ", fontSize = 13.sp) })
+                for (midi in tuning.reversed()) {
+                    FilterChip(selected = nearest == midi, onClick = {}, label = { Text(Theory.openName(midi, flats), fontSize = 13.sp) })
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -412,6 +415,43 @@ private fun PianoCard(s: ToolsUiState, vm: ToolsViewModel) {
 
 private const val FRETS = 15
 
+/** 下げたチューニングでは開放弦を ♭ で書く */
+private fun tuningUsesFlats(t: List<Int>) = t.any { Math.floorMod(it, 12) in intArrayOf(1, 3, 8, 10) }
+
+@Composable
+private fun TuningControls(s: ToolsUiState, vm: ToolsViewModel) {
+    var open by remember { mutableStateOf(false) }
+    val flats = tuningUsesFlats(s.tuning)
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("チューニング")
+        Box {
+            OutlinedButton(onClick = { open = true }) {
+                Text(GuitarTuning.match(s.tuning.toIntArray())?.label ?: "カスタム")
+            }
+            androidx.compose.material3.DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                for (t in GuitarTuning.entries) {
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text(t.label + "（" + t.midis.reversed().joinToString(" ") { Theory.openName(it, tuningUsesFlats(t.midis.toList())) } + "）") },
+                        onClick = { vm.setTuning(t); open = false },
+                    )
+                }
+            }
+        }
+    }
+    // 1本ずつ半音で調整（6弦→1弦の順に並べる）
+    for (rowStrings in listOf(listOf(5, 4, 3), listOf(2, 1, 0))) {
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            for (str in rowStrings) {
+                Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { vm.shiftString(str, -1) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp)) { Text("−") }
+                    Text("${str + 1}弦 ${Theory.openName(s.tuning[str], flats)}", style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { vm.shiftString(str, 1) }, contentPadding = androidx.compose.foundation.layout.PaddingValues(4.dp)) { Text("+") }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
     val rootColor = MaterialTheme.colorScheme.error
@@ -423,7 +463,8 @@ private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             KeyScaleControls(s, vm)
-            Text("上が1弦、下が6弦（標準チューニング）。タップで音が鳴ります。赤 = 主音", style = MaterialTheme.typography.bodySmall)
+            TuningControls(s, vm)
+            Text("上が1弦、下が6弦。左端は開放弦。タップで音が鳴ります。赤 = 主音", style = MaterialTheme.typography.bodySmall)
             val fretW = 58.dp
             val nutW = 40.dp
             Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
@@ -437,7 +478,7 @@ private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
                             val gap = (size.height - top - 8.dp.toPx()) / 5
                             val string = ((o.y - top) / gap + 0.5f).toInt().coerceIn(0, 5)
                             val fret = if (o.x < nut) 0 else ((o.x - nut) / fw).toInt() + 1
-                            vm.playNote(Theory.fretMidi(string, fret.coerceIn(0, FRETS)), NoteSynth.Kind.GUITAR)
+                            vm.playNote(Theory.fretMidi(string, fret.coerceIn(0, FRETS), current.tuning.toIntArray()), NoteSynth.Kind.GUITAR)
                         }
                     }
                 ) {
@@ -448,6 +489,7 @@ private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
                     val bottom = size.height - 8.dp.toPx()
                     val gap = (bottom - top) / 5
                     val paint = android.graphics.Paint().apply { isAntiAlias = true; textAlign = android.graphics.Paint.Align.CENTER; textSize = 11.dp.toPx() }
+                    val tuningArr = st.tuning.toIntArray()
                     drawRect(wood, Offset(nut, top - 8.dp.toPx()), Size(fw * FRETS, bottom - top + 16.dp.toPx()))
                     // ポジションマーク・フレット番号
                     for (f in listOf(3, 5, 7, 9, 15)) drawCircle(Color(0x66FFFFFF), 6.dp.toPx(), Offset(nut + (f - 0.5f) * fw, (top + bottom) / 2))
@@ -457,9 +499,16 @@ private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
                     for (f in 1..FRETS) drawContext.canvas.nativeCanvas.drawText("$f", nut + (f - 0.5f) * fw, 14.dp.toPx(), paint)
                     for (f in 0..FRETS) drawLine(fretColor, Offset(nut + f * fw, top - 8.dp.toPx()), Offset(nut + f * fw, bottom + 8.dp.toPx()), if (f == 0) 5.dp.toPx() else 2.dp.toPx())
                     for (str in 0 until 6) drawLine(stringColor, Offset(0f, top + str * gap), Offset(size.width, top + str * gap), (1 + str * 0.4f).dp.toPx())
+                    // 開放弦の音名（丸が無い弦だけ薄く表示）
+                    paint.color = android.graphics.Color.GRAY
+                    val flatsOpen = tuningUsesFlats(st.tuning)
+                    for (str in 0 until 6) {
+                        if (!Theory.inScale(Math.floorMod(tuningArr[str], 12), st.keyRoot, st.scale))
+                            drawContext.canvas.nativeCanvas.drawText(Theory.openName(tuningArr[str], flatsOpen), nut / 2, top + str * gap + 4.dp.toPx(), paint)
+                    }
                     // 音の丸
                     for (str in 0 until 6) for (f in 0..FRETS) {
-                        val midi = Theory.fretMidi(str, f)
+                        val midi = Theory.fretMidi(str, f, tuningArr)
                         val pc = Math.floorMod(midi, 12)
                         val pressed = midi == st.lastPressed
                         if (!Theory.inScale(pc, st.keyRoot, st.scale) && !pressed) continue
