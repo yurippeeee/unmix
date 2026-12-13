@@ -40,6 +40,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -282,8 +285,8 @@ private fun FileSpectrogram(vm: ToolsViewModel, s: ToolsUiState, modifier: Modif
 
 @Composable
 private fun KeyScaleControls(s: ToolsUiState, vm: ToolsViewModel) {
-    var rootOpen by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
-    var scaleOpen by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var rootOpen by remember { mutableStateOf(false) }
+    var scaleOpen by remember { mutableStateOf(false) }
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text("キー")
         Box {
