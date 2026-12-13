@@ -87,6 +87,7 @@ fun ToolsContent(vm: ToolsViewModel, snackbar: SnackbarHostState) {
         ToolMode.TUNER -> TunerCard(s, vm, startMic)
         ToolMode.SPECTRUM -> SpectrumCards(s, vm, startMic)
         ToolMode.BPM -> BpmCard(s, vm)
+        ToolMode.METRONOME -> MetronomeCard(s, vm)
     }
 }
 
@@ -273,6 +274,72 @@ private fun FileSpectrogram(vm: ToolsViewModel, s: ToolsUiState, modifier: Modif
         if (s.fileTotalFrames > 0) {
             val x = size.width * s.positionFrames / s.fileTotalFrames
             drawLine(head, Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+        }
+    }
+}
+
+// ---------------- メトロノーム ----------------
+
+@Composable
+private fun MetronomeCard(s: ToolsUiState, vm: ToolsViewModel) {
+    val m = s.metro
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // 拍の表示
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                for (b in 0 until m.beatsPerBar) {
+                    val active = s.metroOn && s.metroBeat == b
+                    val head = b == 0 && m.accent
+                    Box(
+                        Modifier.width(if (m.beatsPerBar > 8) 18.dp else 26.dp).height(if (m.beatsPerBar > 8) 18.dp else 26.dp)
+                            .background(
+                                when {
+                                    active && head -> MaterialTheme.colorScheme.error
+                                    active -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.surfaceVariant
+                                },
+                                RoundedCornerShape(50),
+                            )
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { vm.setMetro(m.copy(bpm = m.bpm - 5)) }) { Text("−5") }
+                TextButton(onClick = { vm.setMetro(m.copy(bpm = m.bpm - 1)) }) { Text("−1") }
+                Text(m.bpm.toInt().toString(), fontSize = 56.sp, fontWeight = FontWeight.Bold)
+                TextButton(onClick = { vm.setMetro(m.copy(bpm = m.bpm + 1)) }) { Text("+1") }
+                TextButton(onClick = { vm.setMetro(m.copy(bpm = m.bpm + 5)) }) { Text("+5") }
+            }
+            Text("BPM", style = MaterialTheme.typography.bodySmall)
+            androidx.compose.material3.Slider(
+                value = m.bpm, onValueChange = { vm.setMetro(m.copy(bpm = Math.round(it).toFloat())) }, valueRange = 30f..300f,
+            )
+            s.bpm?.let { tapped ->
+                TextButton(onClick = vm::useTappedBpm) { Text("BPMタブで測ったテンポ（%.0f）を使う".format(tapped)) }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("拍子", Modifier.weight(1f))
+                TextButton(onClick = { vm.setMetro(m.copy(beatsPerBar = m.beatsPerBar - 1)) }) { Text("−") }
+                Text("${m.beatsPerBar}拍", style = MaterialTheme.typography.titleMedium)
+                TextButton(onClick = { vm.setMetro(m.copy(beatsPerBar = m.beatsPerBar + 1)) }) { Text("+") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("刻み")
+                for ((sub, label) in listOf(1 to "4分", 2 to "8分", 3 to "3連", 4 to "16分")) {
+                    FilterChip(selected = m.subdivision == sub, onClick = { vm.setMetro(m.copy(subdivision = sub)) }, label = { Text(label) })
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("1拍目にアクセント", Modifier.weight(1f))
+                androidx.compose.material3.Switch(checked = m.accent, onCheckedChange = { vm.setMetro(m.copy(accent = it)) })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("音量", Modifier.width(48.dp))
+                androidx.compose.material3.Slider(value = m.volume, onValueChange = { vm.setMetro(m.copy(volume = it)) }, modifier = Modifier.weight(1f))
+            }
+            Button(onClick = vm::toggleMetronome, modifier = Modifier.fillMaxWidth().height(56.dp)) {
+                Text(if (s.metroOn) "■ 停止" else "▶ スタート", fontSize = 20.sp)
+            }
         }
     }
 }

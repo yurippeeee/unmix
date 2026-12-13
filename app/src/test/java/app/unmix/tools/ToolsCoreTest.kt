@@ -48,4 +48,34 @@ class ToolsCoreTest {
         assertNull(t.tap(10_000))
         assertEquals(1, t.count)
     }
+
+    /** クリックがサンプル単位で正確な間隔で並び、小節の頭にアクセントが付く */
+    @Test
+    fun metronomeTiming() {
+        val m = MetronomeEngine(44100)
+        m.settings = MetronomeSettings(bpm = 120f, beatsPerBar = 3, subdivision = 2)
+        val buf = FloatArray(1000)
+        repeat(300) { m.render(buf, buf.size) }   // 約6.8秒（ブロックの区切りに関係なく正確か）
+        val clicks = m.history.reversed()
+        val gaps = clicks.zipWithNext { a, b -> b.frame - a.frame }.distinct()
+        println("clicks=${clicks.size} gaps=$gaps")
+        assertTrue(gaps.all { it == 11025L })             // 120BPM の8分 = 0.25秒
+        assertEquals(listOf(0 to 0, 0 to 1, 1 to 0, 1 to 1, 2 to 0, 2 to 1, 0 to 0), clicks.take(7).map { it.beat to it.sub })
+        // 拍頭の音（アクセント）は刻みより大きい
+        val m2 = MetronomeEngine(44100)
+        m2.settings = MetronomeSettings(bpm = 60f, beatsPerBar = 4, subdivision = 2)
+        val big = FloatArray(44100 * 2)
+        m2.render(big, big.size)
+        val head = (0 until 1000).maxOf { abs(big[it]) }
+        val subClick = (22050 until 23050).maxOf { abs(big[it]) }
+        val beat2 = (44100 until 45100).maxOf { abs(big[it]) }
+        assertTrue(head > beat2 && beat2 > subClick)
+        // テンポを変えると次のクリックから反映
+        m.settings = m.settings.copy(bpm = 60f, subdivision = 1)
+        val before = m.history.first().frame
+        repeat(100) { m.render(buf, buf.size) }
+        val after = m.history.reversed().filter { it.frame > before }.map { it.frame }
+        assertEquals(11025L, after[0] - before)          // 変更前に予約済みの1回
+        assertEquals(44100L, after[1] - after[0])
+    }
 }

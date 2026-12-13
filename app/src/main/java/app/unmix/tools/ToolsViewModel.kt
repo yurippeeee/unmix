@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-enum class ToolMode(val label: String) { TUNER("チューナー"), SPECTRUM("スペクトル"), BPM("BPM") }
+enum class ToolMode(val label: String) { TUNER("チューナー"), SPECTRUM("スペクトル"), BPM("BPM"), METRONOME("メトロノーム") }
 
 data class ToolsUiState(
     val mode: ToolMode = ToolMode.TUNER,
@@ -48,6 +48,11 @@ data class ToolsUiState(
     val bpm: Float? = null,
     val taps: Int = 0,
     val message: String? = null,
+    // メトロノーム
+    val metro: MetronomeSettings = MetronomeSettings(),
+    val metroOn: Boolean = false,
+    val metroBeat: Int = -1,
+    val metroSub: Int = 0,
 )
 
 class ToolsViewModel(app: Application) : AndroidViewModel(app) {
@@ -67,7 +72,7 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     fun setMode(m: ToolMode) {
-        if (m != _state.value.mode) stopMic()
+        if (m != _state.value.mode) { stopMic(); stopMetronome() }
         pausePlayer()
         _state.update { it.copy(mode = m) }
     }
@@ -299,16 +304,83 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(bpm = null, taps = 0) }
     }
 
+    // ---- メトロノーム ----
+    private val metro = MetronomeEngine(RATE)
+    @Volatile private var metroRunning = false
+    private var metroThread: Thread? = null
+    private var metroUi: Job? = null
+
+    fun setMetro(m: MetronomeSettings) {
+        val fixed = m.copy(bpm = m.bpm.coerceIn(30f, 300f), beatsPerBar = m.beatsPerBar.coerceIn(1, 12))
+        metro.settings = fixed
+        _state.update { it.copy(metro = fixed) }
+    }
+
+    fun useTappedBpm() {
+        _state.value.bpm?.let { setMetro(_state.value.metro.copy(bpm = Math.round(it).toFloat())) }
+    }
+
+    fun toggleMetronome() = if (metroRunning) stopMetronome() else startMetronome()
+
+    private fun startMetronome() {
+        if (metroRunning) return
+        metro.settings = _state.value.metro
+        metro.reset()
+        val minBuf = android.media.AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+        val track = android.media.AudioTrack.Builder()
+            .setAudioAttributes(
+                android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                    .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build()
+            )
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minBuf, 2048 * 4))
+            .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+        metroRunning = true
+        track.play()
+        metroThread = Thread({
+            val buf = FloatArray(512)
+            try {
+                while (metroRunning) {
+                    metro.render(buf, buf.size)
+                    track.write(buf, 0, buf.size, android.media.AudioTrack.WRITE_BLOCKING)
+                }
+            } finally {
+                track.pause(); track.flush(); track.release()
+            }
+        }, "Metronome").also { it.start() }
+        // 実際に鳴っている位置に合わせて、今の拍を表示する
+        metroUi = viewModelScope.launch {
+            while (isActive && metroRunning) {
+                val head = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+                val c = metro.clickAt(head)
+                _state.update { it.copy(metroBeat = c?.beat ?: -1, metroSub = c?.sub ?: 0) }
+                delay(16)
+            }
+        }
+        _state.update { it.copy(metroOn = true) }
+    }
+
+    fun stopMetronome() {
+        metroRunning = false
+        metroThread?.join(); metroThread = null
+        metroUi?.cancel()
+        _state.update { it.copy(metroOn = false, metroBeat = -1) }
+    }
+
     fun showMessage(m: String) = _state.update { it.copy(message = m) }
     fun clearMessage() = _state.update { it.copy(message = null) }
 
     /** タブを離れたとき */
     fun onLeave() {
-        stopMic(); pausePlayer()
+        stopMic(); pausePlayer(); stopMetronome()
     }
 
     override fun onCleared() {
         stopMic()
+        stopMetronome()
         fileJob?.cancel()
         player?.release()
     }

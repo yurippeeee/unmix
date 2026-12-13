@@ -129,3 +129,83 @@ class TapTempo(private val maxTaps: Int = 12, private val resetMs: Long = 2000) 
 
     fun reset() = taps.clear()
 }
+
+/** メトロノームの設定 */
+data class MetronomeSettings(
+    val bpm: Float = 120f,
+    val beatsPerBar: Int = 4,
+    val subdivision: Int = 1,      // 1拍を何個に刻むか（1, 2, 3, 4）
+    val accent: Boolean = true,
+    val volume: Float = 0.8f,
+)
+
+/**
+ * クリック音を、サンプル単位で正確な位置に並べて生成する（タイマーではなく音のデータ自体で刻むのでぶれない）。
+ * 設定は次のクリックから反映される。
+ */
+class MetronomeEngine(private val sampleRate: Int = 44100) {
+    @Volatile var settings = MetronomeSettings()
+
+    /** クリックが鳴った位置（フレーム）と拍番号（0 始まり）。画面表示の同期用 */
+    data class Click(val frame: Long, val beat: Int, val sub: Int)
+
+    private var pos = 0L
+    private var nextClick = 0.0
+    private var beat = 0
+    private var sub = 0
+    private var clickStart = Long.MIN_VALUE
+    private var clickFreq = 1000f
+    private var clickGain = 0f
+    private val clickLen = (0.035 * sampleRate).toInt()
+
+    /** 鳴らしたクリックの記録（新しい順に最大 64 件） */
+    val history = ArrayDeque<Click>()
+
+    fun reset() {
+        pos = 0; nextClick = 0.0; beat = 0; sub = 0; clickStart = Long.MIN_VALUE
+        synchronized(history) { history.clear() }
+    }
+
+    /** out（モノラル float）の先頭 n フレームを埋める */
+    fun render(out: FloatArray, n: Int) {
+        val s = settings
+        for (i in 0 until n) {
+            if (pos >= nextClick) {
+                // クリックの種類：小節の頭 / 拍 / 刻み
+                val isBarHead = sub == 0 && beat == 0
+                clickFreq = when {
+                    isBarHead && s.accent -> 1760f
+                    sub == 0 -> 1180f
+                    else -> 880f
+                }
+                clickGain = s.volume * when {
+                    isBarHead && s.accent -> 1f
+                    sub == 0 -> 0.75f
+                    else -> 0.4f
+                }
+                clickStart = pos
+                synchronized(history) {
+                    history.addFirst(Click(pos, beat, sub))
+                    while (history.size > 64) history.removeLast()
+                }
+                // 次のクリック位置
+                val interval = 60.0 * sampleRate / s.bpm.coerceIn(20f, 400f) / s.subdivision.coerceAtLeast(1)
+                nextClick += interval
+                sub++
+                if (sub >= s.subdivision) {
+                    sub = 0
+                    beat = (beat + 1) % s.beatsPerBar.coerceAtLeast(1)
+                }
+            }
+            val t = pos - clickStart
+            out[i] = if (t in 0 until clickLen) {
+                val env = kotlin.math.exp(-t / (0.006 * sampleRate)).toFloat()
+                (kotlin.math.sin(2 * Math.PI * clickFreq * t / sampleRate).toFloat()) * env * clickGain
+            } else 0f
+            pos++
+        }
+    }
+
+    /** 再生位置 playedFrame の時点で最後に鳴ったクリック */
+    fun clickAt(playedFrame: Long): Click? = synchronized(history) { history.firstOrNull { it.frame <= playedFrame } }
+}
