@@ -1,0 +1,121 @@
+package app.unmix.tools
+
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.pow
+import kotlin.math.sin
+
+/** スケール（主音からの半音数） */
+enum class MusicScale(val label: String, val intervals: IntArray) {
+    MAJOR("メジャー", intArrayOf(0, 2, 4, 5, 7, 9, 11)),
+    MINOR("マイナー", intArrayOf(0, 2, 3, 5, 7, 8, 10)),
+    HARMONIC_MINOR("ハーモニックマイナー", intArrayOf(0, 2, 3, 5, 7, 8, 11)),
+    MELODIC_MINOR("メロディックマイナー", intArrayOf(0, 2, 3, 5, 7, 9, 11)),
+    MAJOR_PENTA("メジャーペンタ", intArrayOf(0, 2, 4, 7, 9)),
+    MINOR_PENTA("マイナーペンタ", intArrayOf(0, 3, 5, 7, 10)),
+    BLUES("ブルース", intArrayOf(0, 3, 5, 6, 7, 10)),
+    DORIAN("ドリアン", intArrayOf(0, 2, 3, 5, 7, 9, 10)),
+    MIXOLYDIAN("ミクソリディアン", intArrayOf(0, 2, 4, 5, 7, 9, 10)),
+    CHROMATIC("全音（クロマチック）", IntArray(12) { it });
+
+    /** マイナー系か（♭表記の判定に使う） */
+    val minorLike get() = 3 in intervals && 4 !in intervals
+}
+
+enum class LabelMode(val label: String) { NOTE("音名"), DEGREE("ディグリー"), BOTH("両方") }
+
+object Theory {
+    private val SHARPS = arrayOf("C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B")
+    private val FLATS = arrayOf("C", "D♭", "D", "E♭", "E", "F", "G♭", "G", "A♭", "A", "B♭", "B")
+    /** 主音からの半音数 → ディグリー名 */
+    private val DEGREES = arrayOf("1", "♭2", "2", "♭3", "3", "4", "♭5", "5", "♭6", "6", "♭7", "7")
+
+    /** キーの主音（選択肢の表示用） */
+    val ROOT_NAMES = arrayOf("C", "C♯/D♭", "D", "D♯/E♭", "E", "F", "F♯/G♭", "G", "G♯/A♭", "A", "A♯/B♭", "B")
+
+    /** そのキーで ♭ を使うか（F, B♭, E♭, A♭, D♭ メジャーと、その平行調のマイナー） */
+    fun usesFlats(root: Int, scale: MusicScale): Boolean {
+        val majorRoot = if (scale.minorLike) (root + 3) % 12 else root
+        return majorRoot in setOf(5, 10, 3, 8, 1)
+    }
+
+    fun noteName(pc: Int, root: Int, scale: MusicScale): String =
+        (if (usesFlats(root, scale)) FLATS else SHARPS)[Math.floorMod(pc, 12)]
+
+    fun degreeName(pc: Int, root: Int): String = DEGREES[Math.floorMod(pc - root, 12)]
+
+    fun inScale(pc: Int, root: Int, scale: MusicScale) = Math.floorMod(pc - root, 12) in scale.intervals
+
+    fun label(pc: Int, root: Int, scale: MusicScale, mode: LabelMode): String = when (mode) {
+        LabelMode.NOTE -> noteName(pc, root, scale)
+        LabelMode.DEGREE -> degreeName(pc, root)
+        LabelMode.BOTH -> noteName(pc, root, scale) + "\n" + degreeName(pc, root)
+    }
+
+    /** ギター標準チューニングの開放弦（1弦→6弦の MIDI） */
+    val GUITAR_OPEN = intArrayOf(64, 59, 55, 50, 45, 40)
+
+    fun fretMidi(string: Int, fret: Int) = GUITAR_OPEN[string] + fret
+}
+
+/**
+ * タップした音を鳴らす簡単なシンセ（和音もOK）。
+ * ピアノはやわらかい減衰音、ギターはカープラス・ストロング（弦をはじいた音）。
+ */
+class NoteSynth(private val sampleRate: Int = 44100) {
+    enum class Kind { PIANO, GUITAR }
+
+    private abstract class Voice { var done = false; abstract fun next(): Float }
+
+    private inner class PianoVoice(midi: Int) : Voice() {
+        private val f = 440.0 * 2.0.pow((midi - 69) / 12.0)
+        private var t = 0
+        private val decay = 1.2 + 2.0 * (1 - (midi - 36).coerceIn(0, 60) / 60.0) // 低い音ほど長く
+        override fun next(): Float {
+            val time = t.toDouble() / sampleRate
+            val env = (if (t < 200) t / 200.0 else 1.0) * exp(-time / decay * 2.5)
+            var v = 0.0
+            val amps = doubleArrayOf(1.0, 0.5, 0.25, 0.12, 0.06)
+            for (h in amps.indices) v += amps[h] * exp(-time * (h + 1) * 0.8) * sin(2 * PI * f * (h + 1) * time)
+            t++
+            if (env < 0.0005) done = true
+            return (v * env * 0.25).toFloat()
+        }
+    }
+
+    private inner class GuitarVoice(midi: Int) : Voice() {
+        private val f = 440.0 * 2.0.pow((midi - 69) / 12.0)
+        private val buf = FloatArray(maxOf(2, (sampleRate / f).toInt()))
+        private var i = 0
+        private var t = 0
+        private val rnd = java.util.Random(midi.toLong())
+        init { for (k in buf.indices) buf[k] = rnd.nextFloat() * 2 - 1 }
+        override fun next(): Float {
+            val j = (i + 1) % buf.size
+            val out = buf[i]
+            buf[i] = 0.996f * 0.5f * (buf[i] + buf[j])
+            i = j
+            t++
+            if (t > sampleRate * 4) done = true
+            return out * 0.3f
+        }
+    }
+
+    private val voices = ArrayList<Voice>()
+
+    fun trigger(midi: Int, kind: Kind) = synchronized(voices) {
+        voices += if (kind == Kind.PIANO) PianoVoice(midi) else GuitarVoice(midi)
+        while (voices.size > 12) voices.removeAt(0)
+    }
+
+    fun render(out: FloatArray, n: Int) = synchronized(voices) {
+        for (k in 0 until n) {
+            var v = 0f
+            for (voice in voices) v += voice.next()
+            out[k] = v.coerceIn(-1f, 1f)
+        }
+        voices.removeAll { it.done }
+    }
+
+    val active get() = synchronized(voices) { voices.size }
+}

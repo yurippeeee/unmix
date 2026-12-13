@@ -24,7 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-enum class ToolMode(val label: String) { TUNER("チューナー"), SPECTRUM("スペクトル"), BPM("BPM"), METRONOME("メトロノーム") }
+enum class ToolMode(val label: String) { TUNER("チューナー"), SPECTRUM("スペクトル"), BPM("BPM"), METRONOME("メトロノーム"), PIANO("ピアノ"), FRET("指板") }
 
 data class ToolsUiState(
     val mode: ToolMode = ToolMode.TUNER,
@@ -53,6 +53,11 @@ data class ToolsUiState(
     val metroOn: Boolean = false,
     val metroBeat: Int = -1,
     val metroSub: Int = 0,
+    // ピアノ・指板
+    val keyRoot: Int = 0,
+    val scale: MusicScale = MusicScale.MAJOR,
+    val labelMode: LabelMode = LabelMode.NOTE,
+    val lastPressed: Int = -1,       // 最後にタップした音（MIDI）
 )
 
 class ToolsViewModel(app: Application) : AndroidViewModel(app) {
@@ -72,7 +77,7 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     fun setMode(m: ToolMode) {
-        if (m != _state.value.mode) { stopMic(); stopMetronome() }
+        if (m != _state.value.mode) { stopMic(); stopMetronome(); stopSynth() }
         pausePlayer()
         _state.update { it.copy(mode = m) }
     }
@@ -370,17 +375,65 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(metroOn = false, metroBeat = -1) }
     }
 
+    // ---- ピアノ・指板 ----
+    private val synth = NoteSynth(RATE)
+    @Volatile private var synthRunning = false
+    private var synthThread: Thread? = null
+
+    fun setKey(root: Int) = _state.update { it.copy(keyRoot = Math.floorMod(root, 12)) }
+    fun setScale(sc: MusicScale) = _state.update { it.copy(scale = sc) }
+    fun setLabelMode(m: LabelMode) = _state.update { it.copy(labelMode = m) }
+
+    fun playNote(midi: Int, kind: NoteSynth.Kind) {
+        startSynth()
+        synth.trigger(midi, kind)
+        _state.update { it.copy(lastPressed = midi) }
+    }
+
+    private fun startSynth() {
+        if (synthRunning) return
+        val minBuf = android.media.AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+        val track = android.media.AudioTrack.Builder()
+            .setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
+            .setTransferMode(android.media.AudioTrack.MODE_STREAM)
+            .setBufferSizeInBytes(maxOf(minBuf, 1024 * 4))
+            .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .build()
+        synthRunning = true
+        track.play()
+        synthThread = Thread({
+            val buf = FloatArray(256)
+            try {
+                while (synthRunning) {
+                    synth.render(buf, buf.size)
+                    track.write(buf, 0, buf.size, android.media.AudioTrack.WRITE_BLOCKING)
+                }
+            } finally {
+                track.pause(); track.flush(); track.release()
+            }
+        }, "NoteSynth").also { it.start() }
+    }
+
+    fun stopSynth() {
+        synthRunning = false
+        synthThread?.join(); synthThread = null
+    }
+
     fun showMessage(m: String) = _state.update { it.copy(message = m) }
     fun clearMessage() = _state.update { it.copy(message = null) }
 
     /** タブを離れたとき */
     fun onLeave() {
-        stopMic(); pausePlayer(); stopMetronome()
+        stopMic(); pausePlayer(); stopMetronome(); stopSynth()
     }
 
     override fun onCleared() {
         stopMic()
         stopMetronome()
+        stopSynth()
         fileJob?.cancel()
         player?.release()
     }

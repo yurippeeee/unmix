@@ -6,6 +6,8 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -76,18 +78,16 @@ fun ToolsContent(vm: ToolsViewModel, snackbar: SnackbarHostState) {
         else micPermission.launch(Manifest.permission.RECORD_AUDIO)
     }
 
-    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        ToolMode.entries.forEachIndexed { i, m ->
-            SegmentedButton(selected = s.mode == m, onClick = { vm.setMode(m) }, shape = SegmentedButtonDefaults.itemShape(i, ToolMode.entries.size)) {
-                Text(m.label)
-            }
-        }
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        for (m in ToolMode.entries) FilterChip(selected = s.mode == m, onClick = { vm.setMode(m) }, label = { Text(m.label) })
     }
     when (s.mode) {
         ToolMode.TUNER -> TunerCard(s, vm, startMic)
         ToolMode.SPECTRUM -> SpectrumCards(s, vm, startMic)
         ToolMode.BPM -> BpmCard(s, vm)
         ToolMode.METRONOME -> MetronomeCard(s, vm)
+        ToolMode.PIANO -> PianoCard(s, vm)
+        ToolMode.FRET -> FretCard(s, vm)
     }
 }
 
@@ -274,6 +274,215 @@ private fun FileSpectrogram(vm: ToolsViewModel, s: ToolsUiState, modifier: Modif
         if (s.fileTotalFrames > 0) {
             val x = size.width * s.positionFrames / s.fileTotalFrames
             drawLine(head, Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+        }
+    }
+}
+
+// ---------------- ピアノ・指板 ----------------
+
+@Composable
+private fun KeyScaleControls(s: ToolsUiState, vm: ToolsViewModel) {
+    var rootOpen by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    var scaleOpen by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("キー")
+        Box {
+            OutlinedButton(onClick = { rootOpen = true }) { Text(Theory.ROOT_NAMES[s.keyRoot]) }
+            androidx.compose.material3.DropdownMenu(expanded = rootOpen, onDismissRequest = { rootOpen = false }) {
+                Theory.ROOT_NAMES.forEachIndexed { i, n ->
+                    androidx.compose.material3.DropdownMenuItem(text = { Text(n) }, onClick = { vm.setKey(i); rootOpen = false })
+                }
+            }
+        }
+        Box {
+            OutlinedButton(onClick = { scaleOpen = true }) { Text(s.scale.label) }
+            androidx.compose.material3.DropdownMenu(expanded = scaleOpen, onDismissRequest = { scaleOpen = false }) {
+                for (sc in MusicScale.entries) {
+                    androidx.compose.material3.DropdownMenuItem(text = { Text(sc.label) }, onClick = { vm.setScale(sc); scaleOpen = false })
+                }
+            }
+        }
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("表示")
+        for (m in LabelMode.entries) FilterChip(selected = s.labelMode == m, onClick = { vm.setLabelMode(m) }, label = { Text(m.label) })
+    }
+    Text(
+        "スケールの音: " + s.scale.intervals.joinToString(" ") { Theory.noteName(s.keyRoot + it, s.keyRoot, s.scale) + "(" + Theory.degreeName(s.keyRoot + it, s.keyRoot) + ")" },
+        style = MaterialTheme.typography.bodySmall,
+    )
+}
+
+private const val PIANO_LOW = 48   // C3
+private const val PIANO_HIGH = 83  // B5
+
+@Composable
+private fun PianoCard(s: ToolsUiState, vm: ToolsViewModel) {
+    val rootColor = MaterialTheme.colorScheme.error
+    val scaleColor = MaterialTheme.colorScheme.primary
+    val outline = MaterialTheme.colorScheme.outline
+    val pressedColor = Color(0xFFFFD54F)
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            KeyScaleControls(s, vm)
+            Text("鍵盤をタップすると音が鳴ります（横にスクロール）。赤 = 主音、青 = スケールの音", style = MaterialTheme.typography.bodySmall)
+            val whites = (PIANO_LOW..PIANO_HIGH).filter { Math.floorMod(it, 12) in intArrayOf(0, 2, 4, 5, 7, 9, 11) }
+            val keyW = 44.dp
+            val scroll = rememberScrollState()
+            LaunchedEffect(Unit) { scroll.scrollTo(scroll.maxValue / 3) }
+            Box(Modifier.fillMaxWidth().horizontalScroll(scroll)) {
+                val current by rememberUpdatedState(s)
+                Canvas(
+                    Modifier.width(keyW * whites.size).height(200.dp).pointerInput(Unit) {
+                        detectTapGestures { o ->
+                            val ww = size.width.toFloat() / whites.size
+                            val bh = size.height * 0.6f
+                            // 黒鍵を先に判定
+                            var hit = -1
+                            if (o.y < bh) {
+                                for ((i, w) in whites.withIndex()) {
+                                    val black = w + 1
+                                    if (black > PIANO_HIGH || Math.floorMod(black, 12) !in intArrayOf(1, 3, 6, 8, 10)) continue
+                                    val cx = (i + 1) * ww
+                                    if (abs(o.x - cx) < ww * 0.3f) { hit = black; break }
+                                }
+                            }
+                            if (hit < 0) hit = whites[(o.x / ww).toInt().coerceIn(0, whites.size - 1)]
+                            vm.playNote(hit, NoteSynth.Kind.PIANO)
+                        }
+                    }
+                ) {
+                    val ww = size.width / whites.size
+                    val bh = size.height * 0.6f
+                    val st = current
+                    val paint = android.graphics.Paint().apply { isAntiAlias = true; textAlign = android.graphics.Paint.Align.CENTER; textSize = 11.dp.toPx() }
+                    fun labelLines(midi: Int) = Theory.label(midi, st.keyRoot, st.scale, st.labelMode).split("\n")
+                    // 白鍵
+                    for ((i, w) in whites.withIndex()) {
+                        val x = i * ww
+                        val pc = Math.floorMod(w, 12)
+                        val inScale = Theory.inScale(pc, st.keyRoot, st.scale)
+                        val isRoot = pc == st.keyRoot
+                        drawRect(if (w == st.lastPressed) pressedColor else Color.White, Offset(x, 0f), Size(ww, size.height))
+                        drawRect(outline, Offset(x, 0f), Size(ww, size.height), style = Stroke(1.dp.toPx()))
+                        if (inScale) {
+                            drawCircle(if (isRoot) rootColor else scaleColor, ww * 0.32f, Offset(x + ww / 2, size.height - ww * 0.75f))
+                            paint.color = android.graphics.Color.WHITE
+                            val lines = labelLines(w)
+                            lines.forEachIndexed { k, t ->
+                                drawContext.canvas.nativeCanvas.drawText(t, x + ww / 2, size.height - ww * 0.75f + (k - (lines.size - 1) / 2f) * 12.dp.toPx() + 4.dp.toPx(), paint)
+                            }
+                        }
+                        if (pc == 0) {
+                            paint.color = android.graphics.Color.GRAY
+                            drawContext.canvas.nativeCanvas.drawText("C${w / 12 - 1}", x + ww / 2, size.height - 4.dp.toPx(), paint)
+                        }
+                    }
+                    // 黒鍵
+                    for ((i, w) in whites.withIndex()) {
+                        val black = w + 1
+                        if (black > PIANO_HIGH || Math.floorMod(black, 12) !in intArrayOf(1, 3, 6, 8, 10)) continue
+                        val cx = (i + 1) * ww
+                        val pc = Math.floorMod(black, 12)
+                        drawRect(if (black == st.lastPressed) pressedColor else Color(0xFF222222), Offset(cx - ww * 0.3f, 0f), Size(ww * 0.6f, bh))
+                        if (Theory.inScale(pc, st.keyRoot, st.scale)) {
+                            drawCircle(if (pc == st.keyRoot) rootColor else scaleColor, ww * 0.26f, Offset(cx, bh - ww * 0.45f))
+                            paint.color = android.graphics.Color.WHITE
+                            val lines = labelLines(black)
+                            lines.forEachIndexed { k, t ->
+                                drawContext.canvas.nativeCanvas.drawText(t, cx, bh - ww * 0.45f + (k - (lines.size - 1) / 2f) * 12.dp.toPx() + 4.dp.toPx(), paint)
+                            }
+                        }
+                    }
+                }
+            }
+            if (s.lastPressed >= 0) {
+                Text(
+                    "最後に押した音: ${Theory.noteName(s.lastPressed, s.keyRoot, s.scale)}${s.lastPressed / 12 - 1}" +
+                        "（${Theory.degreeName(s.lastPressed, s.keyRoot)}${if (Theory.inScale(s.lastPressed, s.keyRoot, s.scale)) "" else "・スケール外"}）",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+    }
+}
+
+private const val FRETS = 15
+
+@Composable
+private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
+    val rootColor = MaterialTheme.colorScheme.error
+    val scaleColor = MaterialTheme.colorScheme.primary
+    val wood = Color(0xFF5D4037)
+    val fretColor = Color(0xFFBDBDBD)
+    val stringColor = Color(0xFFE0E0E0)
+    val pressedColor = Color(0xFFFFD54F)
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            KeyScaleControls(s, vm)
+            Text("上が1弦、下が6弦（標準チューニング）。タップで音が鳴ります。赤 = 主音", style = MaterialTheme.typography.bodySmall)
+            val fretW = 58.dp
+            val nutW = 40.dp
+            Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                val current by rememberUpdatedState(s)
+                Canvas(
+                    Modifier.width(nutW + fretW * FRETS).height(240.dp).pointerInput(Unit) {
+                        detectTapGestures { o ->
+                            val nut = nutW.toPx()
+                            val fw = fretW.toPx()
+                            val top = 24.dp.toPx()
+                            val gap = (size.height - top - 8.dp.toPx()) / 5
+                            val string = ((o.y - top) / gap + 0.5f).toInt().coerceIn(0, 5)
+                            val fret = if (o.x < nut) 0 else ((o.x - nut) / fw).toInt() + 1
+                            vm.playNote(Theory.fretMidi(string, fret.coerceIn(0, FRETS)), NoteSynth.Kind.GUITAR)
+                        }
+                    }
+                ) {
+                    val st = current
+                    val nut = nutW.toPx()
+                    val fw = fretW.toPx()
+                    val top = 24.dp.toPx()
+                    val bottom = size.height - 8.dp.toPx()
+                    val gap = (bottom - top) / 5
+                    val paint = android.graphics.Paint().apply { isAntiAlias = true; textAlign = android.graphics.Paint.Align.CENTER; textSize = 11.dp.toPx() }
+                    drawRect(wood, Offset(nut, top - 8.dp.toPx()), Size(fw * FRETS, bottom - top + 16.dp.toPx()))
+                    // ポジションマーク・フレット番号
+                    for (f in listOf(3, 5, 7, 9, 15)) drawCircle(Color(0x66FFFFFF), 6.dp.toPx(), Offset(nut + (f - 0.5f) * fw, (top + bottom) / 2))
+                    drawCircle(Color(0x66FFFFFF), 6.dp.toPx(), Offset(nut + 11.5f * fw, top + gap * 1.5f))
+                    drawCircle(Color(0x66FFFFFF), 6.dp.toPx(), Offset(nut + 11.5f * fw, top + gap * 3.5f))
+                    paint.color = android.graphics.Color.GRAY
+                    for (f in 1..FRETS) drawContext.canvas.nativeCanvas.drawText("$f", nut + (f - 0.5f) * fw, 14.dp.toPx(), paint)
+                    for (f in 0..FRETS) drawLine(fretColor, Offset(nut + f * fw, top - 8.dp.toPx()), Offset(nut + f * fw, bottom + 8.dp.toPx()), if (f == 0) 5.dp.toPx() else 2.dp.toPx())
+                    for (str in 0 until 6) drawLine(stringColor, Offset(0f, top + str * gap), Offset(size.width, top + str * gap), (1 + str * 0.4f).dp.toPx())
+                    // 音の丸
+                    for (str in 0 until 6) for (f in 0..FRETS) {
+                        val midi = Theory.fretMidi(str, f)
+                        val pc = Math.floorMod(midi, 12)
+                        val pressed = midi == st.lastPressed
+                        if (!Theory.inScale(pc, st.keyRoot, st.scale) && !pressed) continue
+                        val cx = if (f == 0) nut / 2 else nut + (f - 0.5f) * fw
+                        val cy = top + str * gap
+                        val r = minOf(gap * 0.46f, 15.dp.toPx())
+                        drawCircle(
+                            when { pressed -> pressedColor; pc == st.keyRoot -> rootColor; else -> scaleColor },
+                            r, Offset(cx, cy),
+                        )
+                        paint.color = if (pressed) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                        val lines = Theory.label(pc, st.keyRoot, st.scale, st.labelMode).split("\n")
+                        paint.textSize = if (lines.size > 1) 9.dp.toPx() else 11.dp.toPx()
+                        lines.forEachIndexed { k, t ->
+                            drawContext.canvas.nativeCanvas.drawText(t, cx, cy + (k - (lines.size - 1) / 2f) * 10.dp.toPx() + 4.dp.toPx(), paint)
+                        }
+                    }
+                }
+            }
+            if (s.lastPressed >= 0) {
+                Text(
+                    "最後に押した音: ${Theory.noteName(s.lastPressed, s.keyRoot, s.scale)}${s.lastPressed / 12 - 1}" +
+                        "（${Theory.degreeName(s.lastPressed, s.keyRoot)}${if (Theory.inScale(s.lastPressed, s.keyRoot, s.scale)) "" else "・スケール外"}）",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
         }
     }
 }
