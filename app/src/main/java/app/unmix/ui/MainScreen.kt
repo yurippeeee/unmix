@@ -47,6 +47,8 @@ import app.unmix.video.VideoContent
 import app.unmix.video.VideoViewModel
 import app.unmix.split.SplitContent
 import app.unmix.split.SplitViewModel
+import app.unmix.tools.ToolsContent
+import app.unmix.tools.ToolsViewModel
 import androidx.compose.material3.Tab
 import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.runtime.mutableIntStateOf
@@ -55,7 +57,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
-    vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel, splitVm: SplitViewModel,
+    vm: MainViewModel, tuneVm: TuneViewModel, videoVm: VideoViewModel, splitVm: SplitViewModel, toolsVm: ToolsViewModel,
     requestNotificationPermission: () -> Unit,
 ) {
     var tab by rememberSaveable { mutableIntStateOf(0) }
@@ -83,12 +85,14 @@ fun MainScreen(
                     if (t != 1) tuneVm.pause()
                     if (t != 2) videoVm.openCamera(false)
                     if (t != 3) splitVm.pause()
+                    if (t != 4) toolsVm.onLeave()
                 }
                 ScrollableTabRow(selectedTabIndex = tab, edgePadding = 8.dp) {
                     Tab(selected = tab == 0, onClick = { select(0) }, text = { Text("音源分離") })
                     Tab(selected = tab == 1, onClick = { select(1) }, text = { Text("ピッチ補正") })
                     Tab(selected = tab == 2, onClick = { select(2) }, text = { Text("動画") })
                     Tab(selected = tab == 3, onClick = { select(3) }, text = { Text("分割") })
+                    Tab(selected = tab == 4, onClick = { select(4) }, text = { Text("ツール") })
                 }
             }
         },
@@ -112,6 +116,10 @@ fun MainScreen(
             }
             if (tab == 3) {
                 SplitContent(splitVm, snackbar)
+                return@Column
+            }
+            if (tab == 4) {
+                ToolsContent(toolsVm, snackbar)
                 return@Column
             }
             Card(Modifier.fillMaxWidth()) {

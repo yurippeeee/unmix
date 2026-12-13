@@ -1,0 +1,301 @@
+package app.unmix.tools
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlin.math.abs
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ToolsContent(vm: ToolsViewModel, snackbar: SnackbarHostState) {
+    val s by vm.state.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    LaunchedEffect(s.message) { s.message?.let { snackbar.showSnackbar(it); vm.clearMessage() } }
+    DisposableEffect(Unit) { onDispose { vm.onLeave() } }
+    val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        if (ok) vm.startMic() else vm.showMessage("マイクの許可が必要です")
+    }
+    val startMic = {
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) vm.startMic()
+        else micPermission.launch(Manifest.permission.RECORD_AUDIO)
+    }
+
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        ToolMode.entries.forEachIndexed { i, m ->
+            SegmentedButton(selected = s.mode == m, onClick = { vm.setMode(m) }, shape = SegmentedButtonDefaults.itemShape(i, ToolMode.entries.size)) {
+                Text(m.label)
+            }
+        }
+    }
+    when (s.mode) {
+        ToolMode.TUNER -> TunerCard(s, vm, startMic)
+        ToolMode.SPECTRUM -> SpectrumCards(s, vm, startMic)
+        ToolMode.BPM -> BpmCard(s, vm)
+    }
+}
+
+// ---------------- チューナー ----------------
+
+@Composable
+private fun TunerCard(s: ToolsUiState, vm: ToolsViewModel, startMic: () -> Unit) {
+    val good = Color(0xFF2E7D32)
+    val warn = Color(0xFFF9A825)
+    val bad = MaterialTheme.colorScheme.error
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val note = if (s.tunerHz > 0) TunerNote.of(s.tunerHz, s.a4) else null
+            val color = when {
+                note == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                abs(note.cents) <= 5 -> good
+                abs(note.cents) <= 15 -> warn
+                else -> bad
+            }
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(note?.name ?: "−", fontSize = 72.sp, fontWeight = FontWeight.Bold, color = color)
+                Text(note?.octave?.toString() ?: "", fontSize = 28.sp, color = color, modifier = Modifier.padding(bottom = 14.dp))
+            }
+            Text(
+                if (note == null) (if (s.micOn) "音を鳴らしてください" else "マイクを開始してください")
+                else "%+.0f セント　%.1f Hz".format(note.cents, s.tunerHz),
+                style = MaterialTheme.typography.titleMedium,
+            )
+            TunerMeter(note?.cents, color, Modifier.fillMaxWidth().height(70.dp))
+            // ギターの開放弦
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val nearest = note?.let { n -> TunerNote.GUITAR.minBy { abs(it.first - n.midi) }.takeIf { abs(it.first - n.midi) <= 2 } }
+                for ((midi, label) in TunerNote.GUITAR) {
+                    FilterChip(selected = nearest?.first == midi, onClick = {}, label = { Text(label.takeLast(1) + " ", fontSize = 13.sp) })
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { vm.setA4(s.a4 - 1) }) { Text("−") }
+                Text("基準 A4 = ${s.a4.toInt()} Hz")
+                TextButton(onClick = { vm.setA4(s.a4 + 1) }) { Text("+") }
+            }
+            Button(onClick = { if (s.micOn) vm.stopMic() else startMic() }) { Text(if (s.micOn) "停止" else "マイク開始") }
+            Text("対応範囲 約65Hz〜1000Hz（ギター・歌・管楽器など。ベースの低音弦は範囲外）", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@Composable
+private fun TunerMeter(cents: Float?, color: Color, modifier: Modifier) {
+    val line = MaterialTheme.colorScheme.outline
+    val zone = Color(0x332E7D32)
+    Canvas(modifier) {
+        val w = size.width; val h = size.height
+        fun x(c: Float) = w / 2 + c / 50f * (w / 2 - 12.dp.toPx())
+        drawRect(zone, Offset(x(-5f), 0f), Size(x(5f) - x(-5f), h))
+        for (c in -50..50 step 10) {
+            val long = c % 50 == 0 || c == 0
+            drawLine(line, Offset(x(c.toFloat()), if (long) h * 0.1f else h * 0.3f), Offset(x(c.toFloat()), if (long) h * 0.9f else h * 0.7f), 1.dp.toPx())
+        }
+        if (cents != null) {
+            val cx = x(cents.coerceIn(-50f, 50f))
+            drawLine(color, Offset(cx, 0f), Offset(cx, h), 5.dp.toPx())
+        }
+    }
+}
+
+// ---------------- スペクトル ----------------
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SpectrumCards(s: ToolsUiState, vm: ToolsViewModel, startMic: () -> Unit) {
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::pickFile) }
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        SegmentedButton(selected = !s.specFromFile, onClick = { vm.setSpecFromFile(false) }, shape = SegmentedButtonDefaults.itemShape(0, 2)) { Text("マイク（リアルタイム）") }
+        SegmentedButton(selected = s.specFromFile, onClick = { vm.setSpecFromFile(true) }, shape = SegmentedButtonDefaults.itemShape(1, 2)) { Text("ファイル") }
+    }
+    if (!s.specFromFile) {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (s.peakHz > 0 && s.micOn) "ピーク %.0f Hz".format(s.peakHz) else "スペクトル",
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                    )
+                    Button(onClick = { if (s.micOn) vm.stopMic() else startMic() }) { Text(if (s.micOn) "停止" else "マイク開始") }
+                }
+                SpectrumGraph(s.spectrum, vm.analyzer, Modifier.fillMaxWidth().height(180.dp).clipToBounds())
+                Text("スペクトログラム（右端が今・約7秒）", style = MaterialTheme.typography.bodySmall)
+                LiveSpectrogram(vm, s.liveVersion, Modifier.fillMaxWidth().height(200.dp))
+            }
+        }
+    } else {
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(s.fileName ?: "ファイルを選んでください", style = MaterialTheme.typography.titleMedium)
+                OutlinedButton(onClick = { pick.launch(arrayOf("audio/*", "video/*")) }) { Text("ファイルを選ぶ") }
+                if (s.fileProgress in 0..99) {
+                    Text("解析中 ${s.fileProgress}%（左から順に表示されます）", style = MaterialTheme.typography.bodySmall)
+                    LinearProgressIndicator(progress = { s.fileProgress / 100f }, modifier = Modifier.fillMaxWidth())
+                }
+                if (s.fileProgress >= 0) {
+                    Text("タップでその位置へ", style = MaterialTheme.typography.bodySmall)
+                    FileSpectrogram(vm, s, Modifier.fillMaxWidth().height(220.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        FilledIconButton(onClick = vm::togglePlay) {
+                            if (s.isPlaying) Text("❚❚") else Icon(Icons.Filled.PlayArrow, contentDescription = "再生")
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text("${fmt(s.positionFrames)} / ${fmt(s.fileTotalFrames)}")
+                    }
+                    Text("再生位置のスペクトル", style = MaterialTheme.typography.bodySmall)
+                    SpectrumGraph(vm.fileSpectrumAt(s.positionFrames), vm.analyzer, Modifier.fillMaxWidth().height(160.dp).clipToBounds())
+                }
+            }
+        }
+    }
+}
+
+private fun fmt(frames: Long): String {
+    val sec = frames / ToolsViewModel.RATE
+    return "%d:%02d:%02d".format(sec / 3600, sec / 60 % 60, sec % 60)
+}
+
+private val FREQ_LABELS = listOf(50f to "50", 100f to "100", 200f to "200", 500f to "500", 1000f to "1k", 2000f to "2k", 5000f to "5k", 10000f to "10k")
+
+@Composable
+private fun SpectrumGraph(spec: FloatArray?, a: SpectrumAnalyzer, modifier: Modifier) {
+    val grid = MaterialTheme.colorScheme.outlineVariant
+    val curve = MaterialTheme.colorScheme.primary
+    val text = MaterialTheme.colorScheme.onSurfaceVariant
+    Canvas(modifier) {
+        val w = size.width; val h = size.height
+        val floor = -100f
+        fun y(db: Float) = h * (db / floor).coerceIn(0f, 1f)
+        val paint = android.graphics.Paint().apply {
+            isAntiAlias = true; textSize = 10.dp.toPx()
+            color = android.graphics.Color.argb(200, (text.red * 255).toInt(), (text.green * 255).toInt(), (text.blue * 255).toInt())
+        }
+        for (db in listOf(-20f, -40f, -60f, -80f)) {
+            drawLine(grid, Offset(0f, y(db)), Offset(w, y(db)), 0.5.dp.toPx())
+            drawContext.canvas.nativeCanvas.drawText("${db.toInt()}dB", 2.dp.toPx(), y(db) - 2.dp.toPx(), paint)
+        }
+        for ((hz, label) in FREQ_LABELS) {
+            val x = w * a.hzToBin(hz) / a.bins
+            drawLine(grid, Offset(x, 0f), Offset(x, h), 0.5.dp.toPx())
+            drawContext.canvas.nativeCanvas.drawText(label, x + 2.dp.toPx(), h - 2.dp.toPx(), paint)
+        }
+        if (spec == null) return@Canvas
+        val path = Path()
+        for (b in spec.indices) {
+            val x = w * (b + 0.5f) / spec.size
+            if (b == 0) path.moveTo(x, y(spec[b])) else path.lineTo(x, y(spec[b]))
+        }
+        drawPath(path, curve, style = Stroke(1.5.dp.toPx()))
+    }
+}
+
+@Composable
+private fun LiveSpectrogram(vm: ToolsViewModel, version: Int, modifier: Modifier) {
+    val img = vm.liveBitmap.asImageBitmap()
+    Canvas(modifier.background(Color.Black).clipToBounds()) {
+        if (version < 0) return@Canvas // version が変わるたびに描き直す
+        val cols = ToolsViewModel.LIVE_COLS
+        val start = vm.liveCol            // 一番古い列
+        val w = size.width; val h = size.height
+        val leftCols = cols - start      // start..cols-1 を左側に
+        val wL = w * leftCols / cols
+        drawImage(img, IntOffset(start, 0), IntSize(leftCols, img.height), IntOffset.Zero, IntSize(wL.toInt(), h.toInt()), filterQuality = FilterQuality.Low)
+        if (start > 0) drawImage(img, IntOffset(0, 0), IntSize(start, img.height), IntOffset(wL.toInt(), 0), IntSize((w - wL).toInt(), h.toInt()), filterQuality = FilterQuality.Low)
+    }
+}
+
+@Composable
+private fun FileSpectrogram(vm: ToolsViewModel, s: ToolsUiState, modifier: Modifier) {
+    val bmp = vm.fileBitmap ?: return
+    val img = bmp.asImageBitmap()
+    val head = Color.White
+    val current by rememberUpdatedState(s)
+    Canvas(modifier.background(Color.Black).clipToBounds().pointerInput(Unit) {
+        detectTapGestures { o -> vm.seekFile((o.x / size.width * current.fileTotalFrames).toLong()) }
+    }) {
+        if (s.fileVersion < 0) return@Canvas
+        drawImage(img, IntOffset.Zero, IntSize(img.width, img.height), IntOffset.Zero, IntSize(size.width.toInt(), size.height.toInt()), filterQuality = FilterQuality.Low)
+        if (s.fileTotalFrames > 0) {
+            val x = size.width * s.positionFrames / s.fileTotalFrames
+            drawLine(head, Offset(x, 0f), Offset(x, size.height), 1.5.dp.toPx())
+        }
+    }
+}
+
+// ---------------- BPM ----------------
+
+@Composable
+private fun BpmCard(s: ToolsUiState, vm: ToolsViewModel) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(s.bpm?.let { "%.1f".format(it) } ?: "−", fontSize = 64.sp, fontWeight = FontWeight.Bold)
+            Text(
+                if (s.bpm == null) "リズムに合わせて下をタップ" else "BPM（${s.taps}回）　半分 %.1f ／ 倍 %.1f".format(s.bpm / 2, s.bpm * 2),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Box(
+                Modifier.fillMaxWidth().height(220.dp)
+                    .background(MaterialTheme.colorScheme.primaryContainer, RoundedCornerShape(24.dp))
+                    .pointerInput(Unit) { detectTapGestures(onPress = { vm.tap() }) },
+                contentAlignment = Alignment.Center,
+            ) { Text("TAP", fontSize = 40.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.onPrimaryContainer) }
+            TextButton(onClick = vm::resetTaps) { Text("リセット") }
+            Text("2秒以上あけるとリセットされます。直近12回の間隔から計算します", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
