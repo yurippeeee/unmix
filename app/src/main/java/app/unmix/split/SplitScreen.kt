@@ -94,7 +94,7 @@ fun SplitContent(vm: SplitViewModel, snackbar: SnackbarHostState) {
                 )
             }
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                for ((label, sec) in listOf("−5秒" to -5f, "−1秒" to -1f, "−0.1" to -0.1f, "+0.1" to 0.1f, "+1秒" to 1f, "+5秒" to 5f)) {
+                for ((label, sec) in listOf("−30秒" to -30f, "−5秒" to -5f, "−1秒" to -1f, "+1秒" to 1f, "+5秒" to 5f, "+30秒" to 30f)) {
                     TextButton(onClick = { vm.seekBy(sec) }, modifier = Modifier.weight(1f)) { Text(label, maxLines = 1) }
                 }
             }
@@ -118,7 +118,7 @@ fun SplitContent(vm: SplitViewModel, snackbar: SnackbarHostState) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextButton(onClick = { vm.seekTo(m) }) { Text("✂ ${fmt(m)}", fontFamily = FontFamily.Monospace) }
                     Spacer(Modifier.weight(1f))
-                    for ((label, sec) in listOf("−0.1" to -0.1f, "−.01" to -0.01f, "+.01" to 0.01f, "+0.1" to 0.1f)) {
+                    for ((label, sec) in listOf("−1秒" to -1f, "−0.1" to -0.1f, "+0.1" to 0.1f, "+1秒" to 1f)) {
                         TextButton(onClick = { vm.nudge(i, sec) }) { Text(label, maxLines = 1) }
                     }
                     TextButton(onClick = { vm.removeMarker(i) }) { Text("削除", color = MaterialTheme.colorScheme.error) }
