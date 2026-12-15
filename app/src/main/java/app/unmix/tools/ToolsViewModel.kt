@@ -170,6 +170,8 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
     var fileCols = 0
         private set
     private var player: UriPlayer? = null
+    /** 再生の飛び先のずれを補正するための波形（解析と同時に作る） */
+    @Volatile private var fileEnvelope: app.unmix.split.Envelope? = null
     private var fileJob: Job? = null
     private var ticker: Job? = null
 
@@ -187,7 +189,9 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
             }
         }.getOrDefault(0L)
         if (durMs <= 0) { _state.update { it.copy(message = "長さがわからないファイルです") }; return }
-        player = runCatching { UriPlayer(ctx, uri) }.getOrNull()?.also { p ->
+        val env = app.unmix.split.Envelope()
+        fileEnvelope = env
+        player = runCatching { UriPlayer(ctx, uri) { fileEnvelope } }.getOrNull()?.also { p ->
             p.onEnded = { _state.update { s -> s.copy(isPlaying = false) } }
         }
         // 1列あたりの時間: 短い曲は細かく（最大 50列/秒）、長い曲は全体を 1200列に
@@ -233,6 +237,7 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
                         _state.update { it.copy(fileProgress = (p * 100).toInt().coerceAtMost(99), fileVersion = it.fileVersion + 1) }
                     }
                 }) { pcm, frames, ch, sr ->
+                    env.push(pcm, frames, ch, sr)
                     if (rate != sr) {
                         rate = sr
                         samplesPerCol = durMs / 1000.0 * sr / cols
@@ -256,6 +261,7 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             flushCol(curCol)
+            env.finish()
             _state.update {
                 it.copy(fileProgress = if (r.isSuccess) 100 else -1, fileVersion = it.fileVersion + 1,
                     message = r.exceptionOrNull()?.let { e -> if (e is InterruptedException) null else "解析できませんでした: ${e.message}" })

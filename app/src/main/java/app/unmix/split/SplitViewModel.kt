@@ -88,7 +88,7 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun open(u: Uri, name: String, restore: Boolean) {
         release()
-        val p = runCatching { UriPlayer(ctx, u) }.getOrElse {
+        val p = runCatching { UriPlayer(ctx, u) { envelope.takeIf { _state.value.waveProgress >= 100 || it.readyFrames > 0 } } }.getOrElse {
             _state.update { s -> s.copy(message = if (restore) null else "開けませんでした: ${it.message}") }
             return
         }

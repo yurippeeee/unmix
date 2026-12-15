@@ -118,6 +118,81 @@ object AudioDecoder {
         return Info(sampleRate, channels, durationUs)
     }
 
+    /**
+     * startUs に飛んで seconds 秒だけデコードし、10ms ごとの音量（Envelope と同じ計算）を返す。
+     * @return (デコーダーが言う開始時刻 µs, 音量) 。読めなければ null
+     */
+    fun snippetRms(context: Context, uri: Uri, startUs: Long, seconds: Float): Pair<Long, FloatArray>? {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(context, uri, null)
+            val track = (0 until ex.trackCount).firstOrNull {
+                ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
+            } ?: return null
+            ex.selectTrack(track)
+            val fmt = ex.getTrackFormat(track)
+            ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+            val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            codec.configure(fmt, null, null, 0)
+            codec.start()
+            var sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            var isFloat = false
+            val info = MediaCodec.BufferInfo()
+            var firstPts = -1L
+            val bins = ArrayList<Float>()
+            var sum = 0.0; var cnt = 0; var pos = 0L; var bin = 0L
+            var inputDone = false
+            val deadline = System.currentTimeMillis() + 3000
+            try {
+                while (System.currentTimeMillis() < deadline) {
+                    if (!inputDone) {
+                        val i = codec.dequeueInputBuffer(5_000)
+                        if (i >= 0) {
+                            val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
+                            if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inputDone = true }
+                            else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                        }
+                    }
+                    val o = codec.dequeueOutputBuffer(info, 5_000)
+                    if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val f = codec.outputFormat
+                        sr = f.getInteger(MediaFormat.KEY_SAMPLE_RATE); ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                        isFloat = f.containsKey(MediaFormat.KEY_PCM_ENCODING) && f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
+                    } else if (o >= 0) {
+                        if (info.size > 0) {
+                            if (firstPts < 0) firstPts = info.presentationTimeUs
+                            val b = codec.getOutputBuffer(o)!!
+                            b.position(info.offset); b.limit(info.offset + info.size)
+                            val bb = b.slice().order(ByteOrder.nativeOrder())
+                            val frames = info.size / ((if (isFloat) 4 else 2) * ch)
+                            for (k in 0 until frames) {
+                                var a = 0f
+                                for (c in 0 until minOf(ch, 2)) {
+                                    val v = if (isFloat) kotlin.math.abs(bb.getFloat((k * ch + c) * 4))
+                                    else kotlin.math.abs(bb.getShort((k * ch + c) * 2).toInt()) / 32768f
+                                    if (v > a) a = v
+                                }
+                                val nb = pos * 100 / sr
+                                if (nb != bin) { bins += if (cnt > 0) kotlin.math.sqrt(sum / cnt).toFloat() else 0f; sum = 0.0; cnt = 0; bin = nb }
+                                sum += (a * a).toDouble(); cnt++; pos++
+                            }
+                        }
+                        codec.releaseOutputBuffer(o, false)
+                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || pos >= sr * seconds) break
+                    }
+                }
+            } finally {
+                codec.stop(); codec.release()
+            }
+            return if (firstPts < 0) null else firstPts to bins.toFloatArray()
+        } catch (e: Exception) {
+            return null
+        } finally {
+            ex.release()
+        }
+    }
+
     /** 44.1kHz ステレオの float ブロックにして渡す（リサンプル込み） */
     private fun decodeStereo44(
         context: Context, uri: Uri, isCancelled: () -> Boolean, onProgress: (Float) -> Unit,

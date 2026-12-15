@@ -104,6 +104,10 @@ class Envelope {
         return out
     }
 
+    /** 10ms ごとの音量（作成済みの数と値） */
+    val rmsReady: Int get() = rmsCount
+    fun rmsAt(i: Int): Float = rms[i]
+
     /** around の前後 radius フレームで一番音が小さい位置（10ms 単位）。波形未作成なら around のまま */
     fun quietestNear(around: Long, radius: Long): Long {
         val a = maxOf(0L, (around - radius) * RMS_HZ / SplitCore.RATE)
@@ -201,5 +205,49 @@ class SegmentSplitter(
 
     fun finish() {
         if (seg >= 0) sink.end(seg)
+    }
+}
+
+/**
+ * 再生の飛び先のずれを測る。
+ * mp3（特に可変ビットレート）は、標準プレーヤーが飛び先の時刻を推測で決めるので、長いファイルでは数秒ずれる。
+ * 飛んだ先を少しだけデコードして、その音量の形が波形（頭から正確に読んだもの）のどこに一致するかを探す。
+ */
+object SeekAlign {
+    /**
+     * @param snippet 飛んだ先から読んだ 10ms ごとの音量
+     * @param claimedBin プレーヤーが「ここだ」と思っている位置（10ms 単位）
+     * @return 本当の位置 - claimedBin（10ms 単位）。はっきりしないときは null
+     */
+    fun findOffset(snippet: FloatArray, env: Envelope, claimedBin: Int, searchBins: Int = 1500): Int? {
+        val n = snippet.size
+        if (n < 50) return null
+        val a = FloatArray(n) { kotlin.math.ln(snippet[it] + 1e-4f) }
+        val ma = a.average().toFloat()
+        var va = 0f
+        for (i in 0 until n) { a[i] -= ma; va += a[i] * a[i] }
+        if (va < n * 0.05f) return null   // ほぼ一定（無音など）では決められない
+        val ready = env.rmsReady
+        var best = Int.MIN_VALUE
+        var bestScore = -1f
+        var second = -1f
+        val b = FloatArray(n)
+        for (lag in -searchBins..searchBins) {
+            val start = claimedBin + lag
+            if (start < 0 || start + n > ready) continue
+            var mb = 0f
+            for (i in 0 until n) { b[i] = kotlin.math.ln(env.rmsAt(start + i) + 1e-4f); mb += b[i] }
+            mb /= n
+            var dot = 0f; var vb = 0f
+            for (i in 0 until n) { val x = b[i] - mb; dot += a[i] * x; vb += x * x }
+            if (vb <= 0f) continue
+            val score = dot / kotlin.math.sqrt(va * vb)
+            if (score > bestScore) {
+                if (kotlin.math.abs(lag - best) > 20) second = bestScore
+                bestScore = score; best = lag
+            } else if (kotlin.math.abs(lag - best) > 20 && score > second) second = score
+        }
+        // 一致がはっきりしているときだけ採用（くり返しの多い曲で別の小節に合ってしまうのを防ぐ）
+        return if (bestScore > 0.7f && bestScore - second > 0.03f) best else null
     }
 }
