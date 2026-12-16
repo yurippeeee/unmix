@@ -19,8 +19,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-/** 録音・音程チェック中の状態。history は直近5秒（10msごと）の音程 Hz */
-class LiveUi(val recording: Boolean, val elapsedMs: Long, val hz: Float, val history: FloatArray)
+/** 音程の記録（10ms ごと、最大30分）。録音スレッドが書き、画面が読む */
+class PitchHistory(capacity: Int = 180_000) {
+    val data = FloatArray(capacity)
+    @Volatile var count = 0
+        private set
+
+    fun add(hz: Float) {
+        if (count < data.size) { data[count] = hz; count++ }
+    }
+}
+
+/** 録音・音程チェックの状態。active = マイクを使っている最中（false は止めた後の見返し） */
+class LiveUi(val recording: Boolean, val active: Boolean, val elapsedMs: Long, val hz: Float, val version: Int)
 
 data class TuneUiState(
     val sourceName: String? = null,
@@ -40,6 +51,7 @@ data class TuneUiState(
     val durationMs: Long = 0,
     val message: String? = null,
     val live: LiveUi? = null,
+    val graphWindowSec: Int = 15,          // 音程グラフに表示する幅（0 = 全部）
     val hasAccomp: Boolean = false,       // 伴奏（ギターなど）がある＝弾き語りを分離したもの
     val withAccomp: Boolean = true,       // 伴奏と合わせて聴く
     val vocalGainDb: Float = 0f,
@@ -173,34 +185,44 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
     private var recorder: LiveRecorder? = null
     private val recFile get() = File(getApplication<Application>().cacheDir, "recording.wav")
 
+    /** いまの（または直前の）音程チェックの記録 */
+    var liveHistory = PitchHistory()
+        private set
+
     fun startLive(record: Boolean) {
         if (recorder != null) return
         pause()
-        val history = FloatArray(500)
-        var count = 0
+        val history = PitchHistory()
+        liveHistory = history
         var last = 0f
+        var version = 0
         val r = LiveRecorder(if (record) recFile else null) { hz, _ ->
-            System.arraycopy(history, 1, history, 0, history.size - 1)
-            history[history.size - 1] = hz
+            history.add(hz)
             last = hz
-            if (++count % 3 == 0) {
-                _state.update {
-                    it.copy(live = LiveUi(record, count * 10L, last, history.copyOf()))
-                }
+            if (history.count % 3 == 0) {
+                version++
+                _state.update { it.copy(live = LiveUi(record, true, history.count * 10L, last, version)) }
             }
         }
         runCatching { r.start() }.onSuccess {
             recorder = r
-            _state.update { it.copy(live = LiveUi(record, 0, 0f, FloatArray(500))) }
+            _state.update { it.copy(live = LiveUi(record, true, 0, 0f, 0)) }
         }.onFailure { e -> showMessage(e.message ?: "マイクを開けませんでした") }
     }
+
+    fun closeLive() = _state.update { it.copy(live = null) }
+
+    fun setGraphWindow(sec: Int) = _state.update { it.copy(graphWindowSec = sec) }
 
     fun stopLive() {
         val r = recorder ?: return
         recorder = null
         val wasRecording = _state.value.live?.recording == true
         val frames = r.stop()
-        _state.update { it.copy(live = null) }
+        // 音程チェックだけのときは、止めた後もグラフを見返せるように残す
+        _state.update {
+            it.copy(live = if (wasRecording) null else it.live?.let { l -> LiveUi(false, false, l.elapsedMs, 0f, l.version + 1) })
+        }
         if (wasRecording) {
             if (frames < SAMPLE_RATE / 2) { showMessage("録音が短すぎます"); return }
             val name = "録音 " + java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date())
