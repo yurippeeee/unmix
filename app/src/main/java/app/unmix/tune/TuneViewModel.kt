@@ -52,6 +52,7 @@ data class TuneUiState(
     val message: String? = null,
     val live: LiveUi? = null,
     val graphWindowSec: Int = 15,          // 音程グラフに表示する幅（0 = 全部）
+    val graphSpan: Int = 0,                // 縦に表示する範囲（半音数、0 = 自動）
     val hasAccomp: Boolean = false,       // 伴奏（ギターなど）がある＝弾き語りを分離したもの
     val withAccomp: Boolean = true,       // 伴奏と合わせて聴く
     val vocalGainDb: Float = 0f,
@@ -213,6 +214,7 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
     fun closeLive() = _state.update { it.copy(live = null) }
 
     fun setGraphWindow(sec: Int) = _state.update { it.copy(graphWindowSec = sec) }
+    fun setGraphSpan(span: Int) = _state.update { it.copy(graphSpan = span) }
 
     fun stopLive() {
         val r = recorder ?: return

@@ -123,7 +123,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
         }
     }
 
-    s.live?.let { LiveCard(it, s.params, s.graphWindowSec, vm) }
+    s.live?.let { LiveCard(it, s.params, s.graphWindowSec, s.graphSpan, vm) }
 
     if (busy) {
         Card(Modifier.fillMaxWidth()) {
@@ -197,7 +197,8 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                 )
             }
             WindowChips(s.graphWindowSec, vm::setGraphWindow)
-            PitchGraph(f0, s.ratios, s.positionMs, s.params, s.graphWindowSec, Modifier.fillMaxWidth().height(280.dp).clipToBounds())
+            SpanChips(s.graphSpan, vm::setGraphSpan)
+            PitchGraph(f0, s.ratios, s.positionMs, s.params, s.graphWindowSec, s.graphSpan, Modifier.fillMaxWidth().height(320.dp).clipToBounds())
             Text(
                 "灰色: 元の音程　色つき: 補正後（今の設定のプレビュー）　横線: 音階の音",
                 style = MaterialTheme.typography.bodySmall,
@@ -266,7 +267,7 @@ internal fun ReverbControls(reverb: ReverbParams, onChange: (ReverbParams) -> Un
 
 /** 録音中・音程チェック中の表示 */
 @Composable
-private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, vm: TuneViewModel) {
+private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, span: Int, vm: TuneViewModel) {
     val good = Color(0xFF2E7D32)
     val warn = Color(0xFFF9A825)
     val bad = MaterialTheme.colorScheme.error
@@ -322,8 +323,9 @@ private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, vm: TuneV
                 CentsMeter(check?.cents, check?.inKey ?: true, Modifier.fillMaxWidth().height(28.dp))
             }
             WindowChips(windowSec, vm::setGraphWindow)
-            LiveGraph(vm.liveHistory, live.version, live.active, windowSec, params, Modifier.fillMaxWidth().height(320.dp))
-            Text("横線はキーの音。左右にドラッグで前の部分を見られます", style = MaterialTheme.typography.bodySmall)
+            SpanChips(span, vm::setGraphSpan)
+            LiveGraph(vm.liveHistory, live.version, live.active, windowSec, span, params, Modifier.fillMaxWidth().height(360.dp))
+            Text("横線はキーの音（太線が主音）。左右にドラッグで前の部分を見られます", style = MaterialTheme.typography.bodySmall)
             if (!live.active) {
                 OutlinedButton(onClick = { vm.startLive(false) }) { Text("もう一度チェックする") }
             }
@@ -332,6 +334,16 @@ private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, vm: TuneV
 }
 
 private val WINDOWS = listOf(5 to "5秒", 15 to "15秒", 30 to "30秒", 60 to "60秒", 0 to "全部")
+
+private val SPANS = listOf(0 to "自動", 12 to "1オクターブ", 24 to "2オクターブ", 36 to "3オクターブ")
+
+@Composable
+private fun SpanChips(selected: Int, onSelect: (Int) -> Unit) {
+    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("縦の範囲", style = MaterialTheme.typography.bodySmall)
+        for ((sp, label) in SPANS) FilterChip(selected = selected == sp, onClick = { onSelect(sp) }, label = { Text(label) })
+    }
+}
 
 @Composable
 private fun WindowChips(selected: Int, onSelect: (Int) -> Unit) {
@@ -362,7 +374,7 @@ internal fun CentsMeter(cents: Float?, inKey: Boolean, modifier: Modifier) {
  * ドラッグで過去にさかのぼれる（チェック中は「最新に戻る」で追従に戻る）。
  */
 @Composable
-private fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, windowSec: Int, p: TuneParams, modifier: Modifier) {
+private fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, windowSec: Int, span: Int, p: TuneParams, modifier: Modifier) {
     var back by remember { mutableStateOf(0f) }   // 右端が最新から何フレーム前か
     val count = history.count
     val windowFrames = if (windowSec == 0) maxOf(count, 500) else windowSec * 100
@@ -381,7 +393,7 @@ private fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, wind
                 val start = end - windowFrames
                 drawPitchTimeline(
                     { i -> if (i in 0 until count) history.data[i] else 0f }, null, start, end, p,
-                    gridColor, scaleColor, curveColor, Color.Transparent, textColor, headAt = null,
+                    gridColor, scaleColor, curveColor, Color.Transparent, textColor, headAt = null, span = span,
                 )
             }
         }
@@ -402,7 +414,7 @@ private val textColor = Color(0xFF888888)
  */
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     hz: (Int) -> Float, tuned: ((Int) -> Float)?, start: Int, end: Int, p: TuneParams,
-    grid: Color, scaleLine: Color, curve: Color, tunedColor: Color, label: Color, headAt: Int?,
+    grid: Color, scaleLine: Color, curve: Color, tunedColor: Color, label: Color, headAt: Int?, span: Int = 0,
 ) {
     val w = size.width
     val h = size.height - 14.dp.toPx()   // 下は時間の目盛り
@@ -422,12 +434,13 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     }
     val orig = columns(hz)
     val tunedCols = tuned?.let { columns(it) }
-    val (lo, hi) = graphRange(orig.filter { !it.isNaN() })
+    val (lo, hi) = graphRange(orig.filter { !it.isNaN() }, span)
     fun y(m: Float) = h * (1f - (m - lo) / (hi - lo))
     for (m in ceil(lo).toInt()..floor(hi).toInt()) {
         val inScale = Math.floorMod(m - p.keyRoot, 12) in p.scale.intervals
+        val isTonic = Math.floorMod(m - p.keyRoot, 12) == 0
         drawLine(if (inScale) scaleLine else grid, Offset(0f, y(m.toFloat())), Offset(w, y(m.toFloat())),
-            if (inScale) 1.2.dp.toPx() else 0.5.dp.toPx())
+            when { isTonic -> 2.dp.toPx(); inScale -> 1.2.dp.toPx(); else -> 0.5.dp.toPx() })
     }
     // 時間の目盛り
     val seconds = span / 100f
@@ -470,20 +483,28 @@ private fun formatSec(ms: Long): String {
     return "%d:%02d".format(s / 60, s % 60)
 }
 
-/** 表示する音程の範囲（外れ値に引っぱられないよう 5〜95% の範囲で決める。8〜24半音） */
-private fun graphRange(midis: List<Float>): Pair<Float, Float> {
-    if (midis.isEmpty()) return 58f to 70f
+/**
+ * 縦に表示する音程の範囲。
+ * span = 0（自動）: 見えている音のほぼ全部（上下1%だけ除く）が入るように。1〜4オクターブ。
+ * span > 0: その半音数で固定し、歌の中心（中央値）に合わせる。
+ */
+private fun graphRange(midis: List<Float>, span: Int = 0): Pair<Float, Float> {
+    if (midis.isEmpty()) return if (span > 0) (64f - span / 2f) to (64f + span / 2f) else 58f to 70f
     val s = midis.sorted()
-    val p5 = s[(s.size * 0.05).toInt()]
-    val p95 = s[(s.size * 0.95).toInt().coerceAtMost(s.size - 1)]
-    val mid = (p5 + p95) / 2
-    val range = (p95 - p5 + 4f).coerceIn(8f, 24f)
+    if (span > 0) {
+        val med = s[s.size / 2]
+        return (med - span / 2f) to (med + span / 2f)
+    }
+    val lo = s[(s.size * 0.01).toInt()]
+    val hi = s[(s.size * 0.99).toInt().coerceAtMost(s.size - 1)]
+    val mid = (lo + hi) / 2
+    val range = (hi - lo + 3f).coerceIn(12f, 48f)
     return (mid - range / 2) to (mid + range / 2)
 }
 
 /** 再生位置まわりの音程グラフ（表示幅は選べる。全部なら曲全体） */
 @Composable
-private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p: TuneParams, windowSec: Int, modifier: Modifier) {
+private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p: TuneParams, windowSec: Int, span: Int, modifier: Modifier) {
     val orig = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
     val tuned = MaterialTheme.colorScheme.primary
     Canvas(modifier) {
@@ -495,7 +516,7 @@ private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p:
         drawPitchTimeline(
             { i -> if (i in f0.indices) f0[i] else 0f },
             ratios?.let { r -> { i: Int -> if (i in f0.indices && f0[i] > 0) f0[i] * r[i] else 0f } },
-            start, end, p, gridColor, scaleColor, orig, tuned, textColor, headAt = center,
+            start, end, p, gridColor, scaleColor, orig, tuned, textColor, headAt = center, span = span,
         )
     }
 }
