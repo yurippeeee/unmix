@@ -325,7 +325,7 @@ private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, span: Int
             WindowChips(windowSec, vm::setGraphWindow)
             SpanChips(span, vm::setGraphSpan)
             LiveGraph(vm.liveHistory, live.version, live.active, windowSec, span, params, Modifier.fillMaxWidth().height(360.dp))
-            Text("横線はキーの音（太線が主音）。左右にドラッグで前の部分を見られます", style = MaterialTheme.typography.bodySmall)
+            Text("緑の横線がキーの音（赤い太線が主音）。範囲外の音は上下の端に▲▼。左右にドラッグで前の部分を見られます", style = MaterialTheme.typography.bodySmall)
             if (!live.active) {
                 OutlinedButton(onClick = { vm.startLive(false) }) { Text("もう一度チェックする") }
             }
@@ -335,7 +335,7 @@ private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, span: Int
 
 private val WINDOWS = listOf(5 to "5秒", 15 to "15秒", 30 to "30秒", 60 to "60秒", 0 to "全部")
 
-private val SPANS = listOf(0 to "自動", 12 to "1オクターブ", 24 to "2オクターブ", 36 to "3オクターブ")
+private val SPANS = listOf(0 to "自動", 12 to "1オクターブ", 18 to "1.5オクターブ", 24 to "2オクターブ")
 
 @Composable
 private fun SpanChips(selected: Int, onSelect: (Int) -> Unit) {
@@ -403,8 +403,8 @@ private fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, wind
     }
 }
 
-private val gridColor = Color(0x33888888)
-private val scaleColor = Color(0x99888888)
+private val gridColor = Color(0x22888888)
+private val scaleColor = Color(0xCC4CAF50)
 private val curveColor = Color(0xFF3F51B5)
 private val textColor = Color(0xFF888888)
 
@@ -415,32 +415,30 @@ private val textColor = Color(0xFF888888)
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     hz: (Int) -> Float, tuned: ((Int) -> Float)?, start: Int, end: Int, p: TuneParams,
     grid: Color, scaleLine: Color, curve: Color, tunedColor: Color, label: Color, headAt: Int?, span: Int = 0,
+    tonicLine: Color = Color(0xFFE53935),
 ) {
     val w = size.width
     val h = size.height - 14.dp.toPx()   // 下は時間の目盛り
     val span = (end - start).coerceAtLeast(1)
-    // 横1列（約2px）ごとに平均した値
+    // 横1列（約2px）ごとにまとめた値（中央値＋一瞬の誤検出を除去）
     val cols = (w / 2f).toInt().coerceAtLeast(10)
-    fun columns(f: (Int) -> Float): FloatArray = FloatArray(cols) { c ->
-        val a = start + (span.toLong() * c / cols).toInt()
-        val b = maxOf(a + 1, start + (span.toLong() * (c + 1) / cols).toInt())
-        var sum = 0f; var n = 0; var total = 0
-        for (i in a until b) {
-            total++
-            val v = f(i)
-            if (v > 0f) { sum += PitchCorrector.hzToMidi(v); n++ }
-        }
-        if (n == 0 || n * 3 < total) Float.NaN else sum / n
-    }
-    val orig = columns(hz)
-    val tunedCols = tuned?.let { columns(it) }
-    val (lo, hi) = graphRange(orig.filter { !it.isNaN() }, span)
+    val orig = PitchGraphRange.columns(hz, start, end, cols)
+    val tunedCols = tuned?.let { PitchGraphRange.columns(it, start, end, cols) }
+    // 今の音：再生位置があればそこ、無ければいちばん新しい音
+    val focus = if (headAt != null) {
+        val c = ((headAt - start).toLong() * cols / span).toInt()
+        (c downTo maxOf(0, c - 25)).firstNotNullOfOrNull { k -> orig.getOrNull(k)?.takeIf { !it.isNaN() } }
+    } else orig.lastOrNull { !it.isNaN() }
+    val (lo, hi) = PitchGraphRange.compute(orig.filter { !it.isNaN() }, span, focus)
     fun y(m: Float) = h * (1f - (m - lo) / (hi - lo))
     for (m in ceil(lo).toInt()..floor(hi).toInt()) {
         val inScale = Math.floorMod(m - p.keyRoot, 12) in p.scale.intervals
         val isTonic = Math.floorMod(m - p.keyRoot, 12) == 0
-        drawLine(if (inScale) scaleLine else grid, Offset(0f, y(m.toFloat())), Offset(w, y(m.toFloat())),
-            when { isTonic -> 2.dp.toPx(); inScale -> 1.2.dp.toPx(); else -> 0.5.dp.toPx() })
+        drawLine(
+            when { isTonic -> tonicLine.copy(alpha = 0.6f); inScale -> scaleLine; else -> grid },
+            Offset(0f, y(m.toFloat())), Offset(w, y(m.toFloat())),
+            when { isTonic -> 2.dp.toPx(); inScale -> 1.5.dp.toPx(); else -> 0.5.dp.toPx() },
+        )
     }
     // 時間の目盛り
     val seconds = span / 100f
@@ -460,15 +458,30 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     }
     fun line(v: FloatArray, color: Color, width: Float) {
         val path = Path()
-        var drawing = false
+        var prev = Float.NaN
+        var marked = 0   // 範囲外の印を出した向き（同じ区間で何度も出さない）
         for (c in v.indices) {
             val m = v[c]
-            if (m.isNaN() || m < lo || m > hi) { drawing = false; continue }
             val x = w * (c + 0.5f) / cols
-            if (drawing) path.lineTo(x, y(m)) else path.moveTo(x, y(m))
-            drawing = true
+            if (m.isNaN()) { prev = Float.NaN; marked = 0; continue }
+            if (m < lo || m > hi) {
+                // 範囲外は線にせず、端に小さな印だけ
+                val dir = if (m > hi) 1 else -1
+                if (marked != dir) {
+                    val tip = if (dir > 0) 1.dp.toPx() else h - 1.dp.toPx()
+                    val base = if (dir > 0) 8.dp.toPx() else h - 8.dp.toPx()
+                    val tri = Path().apply { moveTo(x, tip); lineTo(x - 5.dp.toPx(), base); lineTo(x + 5.dp.toPx(), base); close() }
+                    drawPath(tri, color)
+                    marked = dir
+                }
+                prev = Float.NaN
+                continue
+            }
+            marked = 0
+            if (!prev.isNaN() && kotlin.math.abs(m - prev) <= PitchGraphRange.MAX_JUMP) path.lineTo(x, y(m)) else path.moveTo(x, y(m))
+            prev = m
         }
-        drawPath(path, color, style = Stroke(width))
+        drawPath(path, color, style = Stroke(width, cap = androidx.compose.ui.graphics.StrokeCap.Round))
     }
     line(orig, curve, if (tunedCols != null) 2.dp.toPx() else 2.5.dp.toPx())
     if (tunedCols != null) line(tunedCols, tunedColor, 2.5.dp.toPx())
@@ -481,25 +494,6 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
 private fun formatSec(ms: Long): String {
     val s = ms / 1000
     return "%d:%02d".format(s / 60, s % 60)
-}
-
-/**
- * 縦に表示する音程の範囲。
- * span = 0（自動）: 見えている音のほぼ全部（上下1%だけ除く）が入るように。1〜4オクターブ。
- * span > 0: その半音数で固定し、歌の中心（中央値）に合わせる。
- */
-private fun graphRange(midis: List<Float>, span: Int = 0): Pair<Float, Float> {
-    if (midis.isEmpty()) return if (span > 0) (64f - span / 2f) to (64f + span / 2f) else 58f to 70f
-    val s = midis.sorted()
-    if (span > 0) {
-        val med = s[s.size / 2]
-        return (med - span / 2f) to (med + span / 2f)
-    }
-    val lo = s[(s.size * 0.01).toInt()]
-    val hi = s[(s.size * 0.99).toInt().coerceAtMost(s.size - 1)]
-    val mid = (lo + hi) / 2
-    val range = (hi - lo + 3f).coerceIn(12f, 48f)
-    return (mid - range / 2) to (mid + range / 2)
 }
 
 /** 再生位置まわりの音程グラフ（表示幅は選べる。全部なら曲全体） */

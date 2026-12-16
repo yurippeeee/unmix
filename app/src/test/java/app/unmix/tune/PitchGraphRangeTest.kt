@@ -1,0 +1,47 @@
+package app.unmix.tune
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class PitchGraphRangeTest {
+    /** mid2C〜hiC（60〜72）あたりを歌っていて、たまに1オクターブ上の誤検出が混ざる */
+    private val singing = List(500) { 60f + (it % 13) } + List(10) { 84f }
+
+    @Test
+    fun autoCoversSingingButIgnoresStrayOutliers() {
+        val (lo, hi) = PitchGraphRange.compute(singing, 0)
+        println("auto: $lo..$hi")
+        assertTrue("at least 1 octave + margin", hi - lo >= 14f)
+        assertTrue("not too wide", hi - lo <= 30f)
+        assertTrue("covers the sung range", lo <= 60f && hi >= 72f)
+    }
+
+    @Test
+    fun fixedSpanFollowsCurrentNote() {
+        // 1オクターブ固定で、今は範囲の中心から離れた高い音（74）を歌っている
+        val (lo, hi) = PitchGraphRange.compute(singing, 12, focus = 74f)
+        println("fixed 12 focus 74: $lo..$hi")
+        assertEquals(12f, hi - lo, 0.001f)
+        assertTrue("current note visible", 74f in lo..hi)
+        val (lo2, hi2) = PitchGraphRange.compute(singing, 12, focus = 55f)
+        assertTrue("low current note visible", 55f in lo2..hi2)
+    }
+
+    @Test
+    fun emptyAndNarrow() {
+        val (lo, hi) = PitchGraphRange.compute(emptyList(), 0)
+        assertTrue(hi - lo >= 14f)
+        val (l2, h2) = PitchGraphRange.compute(List(100) { 65f }, 0, focus = 65f)
+        assertTrue(h2 - l2 >= 14f && 65f in l2..h2)
+    }
+
+    /** 一瞬だけ1オクターブ飛ぶ誤検出は列のまとめで消える */
+    @Test
+    fun columnsRemoveMomentarySpikes() {
+        val a4 = 440f
+        val hz = FloatArray(300) { if (it in 150..151) a4 * 2 else a4 }   // 20ms だけ1オクターブ上
+        val cols = PitchGraphRange.columns({ hz[it] }, 0, 300, 100)
+        assertTrue(cols.all { kotlin.math.abs(it - 69f) < 0.01f })
+    }
+}

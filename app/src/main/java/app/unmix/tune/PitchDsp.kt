@@ -543,3 +543,62 @@ data class NoteCheck(
         fun name(midi: Int) = NAMES[Math.floorMod(midi, 12)] + (Math.floorDiv(midi, 12) - 1)
     }
 }
+
+/**
+ * 縦に表示する音程の範囲（下端, 上端）。
+ * span = 0（自動）: たまの誤検出は無視して（5〜95%）、普段歌っている範囲＋余白。14〜30半音。
+ * span > 0: その半音数で固定。
+ * どちらも focus（今の音）が必ず範囲に入るように縦の位置をずらす。
+ */
+object PitchGraphRange {
+    /** これ以上離れた隣どうしは線でつながない（誤検出の縦線や、音の切り替わり） */
+    const val MAX_JUMP = 2.5f
+
+    /**
+     * 音程グラフ用に [start, end) フレームを cols 列にまとめる（MIDI 番号、無声は NaN）。
+     * 各列は中央値（平均だとオクターブの誤検出に引っぱられる）。さらに前後3列の中央値で、一瞬の誤検出を消す。
+     */
+    fun columns(hz: (Int) -> Float, start: Int, end: Int, cols: Int): FloatArray {
+        val span = (end - start).coerceAtLeast(1)
+        val raw = FloatArray(cols) { c ->
+            val a = start + (span.toLong() * c / cols).toInt()
+            val b = maxOf(a + 1, start + (span.toLong() * (c + 1) / cols).toInt())
+            val v = ArrayList<Float>(b - a)
+            for (i in a until b) { val f = hz(i); if (f > 0f) v += PitchCorrector.hzToMidi(f) }
+            if (v.isEmpty() || v.size * 3 < (b - a)) Float.NaN else { v.sort(); v[v.size / 2] }
+        }
+        return FloatArray(cols) { c ->
+            val x = raw[c]
+            if (x.isNaN()) return@FloatArray x
+            val l = raw.getOrNull(c - 1) ?: Float.NaN
+            val r = raw.getOrNull(c + 1) ?: Float.NaN
+            when {
+                // 両隣が近くて自分だけ飛んでいる → 一瞬の誤検出
+                !l.isNaN() && !r.isNaN() && kotlin.math.abs(l - r) < MAX_JUMP && kotlin.math.abs(x - (l + r) / 2) > MAX_JUMP -> (l + r) / 2
+                !l.isNaN() && !r.isNaN() -> listOf(l, x, r).sorted()[1]
+                else -> x
+            }
+        }
+    }
+
+fun compute(midis: List<Float>, span: Int = 0, focus: Float? = null): Pair<Float, Float> {
+    val s = midis.sorted()
+    val width: Float
+    var mid: Float
+    if (s.isEmpty()) {
+        width = if (span > 0) span.toFloat() else 14f
+        mid = focus ?: 64f
+    } else {
+        val p5 = s[(s.size * 0.05).toInt()]
+        val p95 = s[(s.size * 0.95).toInt().coerceAtMost(s.size - 1)]
+        width = if (span > 0) span.toFloat() else (p95 - p5 + 4f).coerceIn(14f, 30f)
+        mid = s[s.size / 2]
+    }
+    if (focus != null) {
+        val margin = minOf(2f, width / 6)
+        if (focus > mid + width / 2 - margin) mid = focus - width / 2 + margin
+        if (focus < mid - width / 2 + margin) mid = focus + width / 2 - margin
+    }
+    return (mid - width / 2) to (mid + width / 2)
+}
+}
