@@ -46,6 +46,9 @@ android {
     androidResources {
         noCompress += "onnx"
     }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+    }
     buildFeatures {
         compose = true
     }
@@ -77,4 +80,9 @@ dependencies {
     implementation("androidx.camera:camera-view:$camerax")
 
     testImplementation("junit:junit:4.13.2")
+    // 画面部品をスマホ無しで描画して画像にする（Actions で見た目を確認するため）
+    testImplementation("org.robolectric:robolectric:4.13")
+    testImplementation(composeBom)
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

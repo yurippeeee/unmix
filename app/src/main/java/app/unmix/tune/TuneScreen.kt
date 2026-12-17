@@ -374,7 +374,7 @@ internal fun CentsMeter(cents: Float?, inKey: Boolean, modifier: Modifier) {
  * ドラッグで過去にさかのぼれる（チェック中は「最新に戻る」で追従に戻る）。
  */
 @Composable
-private fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, windowSec: Int, span: Int, p: TuneParams, modifier: Modifier) {
+internal fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, windowSec: Int, span: Int, p: TuneParams, modifier: Modifier) {
     var back by remember { mutableStateOf(0f) }   // 右端が最新から何フレーム前か
     val count = history.count
     val windowFrames = if (windowSec == 0) maxOf(count, 500) else windowSec * 100
@@ -495,7 +495,7 @@ private fun formatSec(ms: Long): String {
 
 /** 再生位置まわりの音程グラフ（表示幅は選べる。全部なら曲全体） */
 @Composable
-private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p: TuneParams, windowSec: Int, span: Int, modifier: Modifier) {
+internal fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p: TuneParams, windowSec: Int, span: Int, modifier: Modifier) {
     val orig = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
     val tuned = MaterialTheme.colorScheme.primary
     Canvas(modifier) {
