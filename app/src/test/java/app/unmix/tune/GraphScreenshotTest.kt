@@ -10,6 +10,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -77,17 +80,20 @@ class GraphScreenshotTest {
     fun liveGraph() {
         val hz = singing()
         val params = TuneParams(11, Scale.MAJOR, 0.8f, 120f)
-        for ((window, span) in listOf(15 to 0, 15 to 18, 15 to 12, 60 to 0, 0 to 24)) {
-            val history = PitchHistory().apply { hz.forEach { add(it) } }
-            compose.setContent {
-                MaterialTheme(colorScheme = darkColorScheme()) {
-                    Column(Modifier.testTag("shot").background(MaterialTheme.colorScheme.surface).padding(8.dp)) {
-                        Text("音程チェック 表示幅=${if (window == 0) "全部" else "${window}秒"} 縦=${if (span == 0) "自動" else "${span}半音"}",
-                            color = MaterialTheme.colorScheme.onSurface)
-                        LiveGraph(history, 1, true, window, span, params, Modifier.width(380.dp).height(360.dp))
-                    }
+        val history = PitchHistory().apply { hz.forEach { add(it) } }
+        var setting by mutableStateOf(15 to 0)
+        compose.setContent {
+            val (window, span) = setting
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                Column(Modifier.testTag("shot").background(MaterialTheme.colorScheme.surface).padding(8.dp)) {
+                    Text("音程チェック 表示幅=${if (window == 0) "全部" else "${window}秒"} 縦=${if (span == 0) "自動" else "${span}半音"}",
+                        color = MaterialTheme.colorScheme.onSurface)
+                    LiveGraph(history, 1, true, window, span, params, Modifier.width(380.dp).height(360.dp))
                 }
             }
+        }
+        for ((window, span) in listOf(15 to 0, 15 to 18, 15 to 12, 60 to 0, 0 to 24)) {
+            setting = window to span
             compose.waitForIdle()
             shot("live_w${window}_s$span")
         }
