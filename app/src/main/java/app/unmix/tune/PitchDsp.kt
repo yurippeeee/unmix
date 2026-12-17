@@ -602,3 +602,28 @@ fun compute(midis: List<Float>, span: Int = 0, focus: Float? = null): Pair<Float
     return (mid - width / 2) to (mid + width / 2)
 }
 }
+
+/**
+ * 音程グラフの配置（縦の範囲と、横の列ごとの値）。アプリの描画も確認用の画像も、必ずこれを使う。
+ * @param startFrame / endFrame 横の範囲（10ms 単位のフレーム）
+ * @param vSpanSemis 縦の範囲（半音数、0 = 自動）
+ * @param headFrame 再生位置（無ければいちばん新しい音に縦を合わせる）
+ */
+class PitchGraphLayout(val lo: Float, val hi: Float, val cols: Int, val orig: FloatArray, val tuned: FloatArray?) {
+    companion object {
+        fun compute(
+            hz: (Int) -> Float, tuned: ((Int) -> Float)?, startFrame: Int, endFrame: Int, cols: Int,
+            vSpanSemis: Int, headFrame: Int?,
+        ): PitchGraphLayout {
+            val frames = (endFrame - startFrame).coerceAtLeast(1)
+            val orig = PitchGraphRange.columns(hz, startFrame, endFrame, cols)
+            val tunedCols = tuned?.let { PitchGraphRange.columns(it, startFrame, endFrame, cols) }
+            val focus = if (headFrame != null) {
+                val c = ((headFrame - startFrame).toLong() * cols / frames).toInt()
+                (c downTo maxOf(0, c - 25)).firstNotNullOfOrNull { k -> orig.getOrNull(k)?.takeIf { !it.isNaN() } }
+            } else orig.lastOrNull { !it.isNaN() }
+            val (lo, hi) = PitchGraphRange.compute(orig.filter { !it.isNaN() }, vSpanSemis, focus)
+            return PitchGraphLayout(lo, hi, cols, orig, tunedCols)
+        }
+    }
+}

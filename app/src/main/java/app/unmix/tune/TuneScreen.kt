@@ -393,7 +393,7 @@ private fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, wind
                 val start = end - windowFrames
                 drawPitchTimeline(
                     { i -> if (i in 0 until count) history.data[i] else 0f }, null, start, end, p,
-                    gridColor, scaleColor, curveColor, Color.Transparent, textColor, headAt = null, span = span,
+                    gridColor, scaleColor, curveColor, Color.Transparent, textColor, headAt = null, vSpan = span,
                 )
             }
         }
@@ -414,22 +414,19 @@ private val textColor = Color(0xFF888888)
  */
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     hz: (Int) -> Float, tuned: ((Int) -> Float)?, start: Int, end: Int, p: TuneParams,
-    grid: Color, scaleLine: Color, curve: Color, tunedColor: Color, label: Color, headAt: Int?, span: Int = 0,
+    grid: Color, scaleLine: Color, curve: Color, tunedColor: Color, label: Color, headAt: Int?, vSpan: Int = 0,
     tonicLine: Color = Color(0xFFE53935),
 ) {
     val w = size.width
     val h = size.height - 14.dp.toPx()   // 下は時間の目盛り
-    val span = (end - start).coerceAtLeast(1)
-    // 横1列（約2px）ごとにまとめた値（中央値＋一瞬の誤検出を除去）
-    val cols = (w / 2f).toInt().coerceAtLeast(10)
-    val orig = PitchGraphRange.columns(hz, start, end, cols)
-    val tunedCols = tuned?.let { PitchGraphRange.columns(it, start, end, cols) }
-    // 今の音：再生位置があればそこ、無ければいちばん新しい音
-    val focus = if (headAt != null) {
-        val c = ((headAt - start).toLong() * cols / span).toInt()
-        (c downTo maxOf(0, c - 25)).firstNotNullOfOrNull { k -> orig.getOrNull(k)?.takeIf { !it.isNaN() } }
-    } else orig.lastOrNull { !it.isNaN() }
-    val (lo, hi) = PitchGraphRange.compute(orig.filter { !it.isNaN() }, span, focus)
+    val frames = (end - start).coerceAtLeast(1)   // 横の範囲（フレーム数）
+    // 横1列（約2px）ごと。縦の範囲（vSpan 半音）と列の値は共通の計算（PitchGraphLayout）で決める
+    val layout = PitchGraphLayout.compute(hz, tuned, start, end, (w / 2f).toInt().coerceAtLeast(10), vSpan, headAt)
+    val cols = layout.cols
+    val orig = layout.orig
+    val tunedCols = layout.tuned
+    val lo = layout.lo
+    val hi = layout.hi
     fun y(m: Float) = h * (1f - (m - lo) / (hi - lo))
     for (m in ceil(lo).toInt()..floor(hi).toInt()) {
         val inScale = Math.floorMod(m - p.keyRoot, 12) in p.scale.intervals
@@ -441,7 +438,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
         )
     }
     // 時間の目盛り
-    val seconds = span / 100f
+    val seconds = frames / 100f
     val step = listOf(1, 2, 5, 10, 15, 30, 60, 120, 300, 600).first { seconds / it <= 8 }
     val paint = android.graphics.Paint().apply {
         isAntiAlias = true; textSize = 10.dp.toPx(); textAlign = android.graphics.Paint.Align.CENTER
@@ -449,7 +446,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     }
     var t = (maxOf(0, start) / 100 / step) * step
     while (t * 100 < end) {
-        val x = w * (t * 100 - start) / span
+        val x = w * (t * 100 - start) / frames
         if (x >= 0) {
             drawLine(grid, Offset(x, 0f), Offset(x, h), 0.5.dp.toPx())
             drawContext.canvas.nativeCanvas.drawText("%d:%02d".format(t / 60, t % 60), x, size.height - 2.dp.toPx(), paint)
@@ -486,7 +483,7 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     line(orig, curve, if (tunedCols != null) 2.dp.toPx() else 2.5.dp.toPx())
     if (tunedCols != null) line(tunedCols, tunedColor, 2.5.dp.toPx())
     headAt?.let {
-        val x = w * (it - start) / span
+        val x = w * (it - start) / frames
         drawLine(Color(0xFFE53935), Offset(x, 0f), Offset(x, h), 1.dp.toPx())
     }
 }
@@ -510,7 +507,7 @@ private fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p:
         drawPitchTimeline(
             { i -> if (i in f0.indices) f0[i] else 0f },
             ratios?.let { r -> { i: Int -> if (i in f0.indices && f0[i] > 0) f0[i] * r[i] else 0f } },
-            start, end, p, gridColor, scaleColor, orig, tuned, textColor, headAt = center, span = span,
+            start, end, p, gridColor, scaleColor, orig, tuned, textColor, headAt = center, vSpan = span,
         )
     }
 }

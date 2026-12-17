@@ -44,4 +44,18 @@ class PitchGraphRangeTest {
         val cols = PitchGraphRange.columns({ hz[it] }, 0, 300, 100)
         assertTrue(cols.all { kotlin.math.abs(it - 69f) < 0.01f })
     }
+
+    /** スクショの不具合の再現: 15秒表示・1.5オクターブで、縦がちょうど18半音になること */
+    @Test
+    fun layoutUsesVerticalSpanNotTimeSpan() {
+        val hz = FloatArray(3000) { if (it % 200 < 150) 440f else 0f }
+        for ((vSpan, expect) in listOf(12 to 12f, 18 to 18f, 24 to 24f)) {
+            val l = PitchGraphLayout.compute({ i -> if (i in hz.indices) hz[i] else 0f }, null, 1500, 3000, 380, vSpan, null)
+            println("vSpan $vSpan -> ${l.lo}..${l.hi}")
+            assertEquals(expect, l.hi - l.lo, 0.001f)
+            assertTrue(69f in l.lo..l.hi)
+        }
+        val auto = PitchGraphLayout.compute({ i -> if (i in hz.indices) hz[i] else 0f }, null, 0, 6000, 380, 0, 2000)
+        assertTrue(auto.hi - auto.lo in 14f..30f)
+    }
 }
