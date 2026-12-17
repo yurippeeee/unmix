@@ -450,7 +450,9 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
         val x = w * (t * 100 - start) / frames
         if (x >= 0) {
             drawLine(grid, Offset(x, 0f), Offset(x, h), 0.5.dp.toPx())
-            drawContext.canvas.nativeCanvas.drawText("%d:%02d".format(t / 60, t % 60), x, size.height - 2.dp.toPx(), paint)
+            val text = "%d:%02d".format(t / 60, t % 60)
+            val half = paint.measureText(text) / 2
+            drawContext.canvas.nativeCanvas.drawText(text, x.coerceIn(half, w - half), size.height - 2.dp.toPx(), paint)
         }
         t += step
     }
