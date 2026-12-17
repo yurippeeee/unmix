@@ -389,7 +389,8 @@ internal fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, win
         }) {
             Canvas(Modifier.matchParentSize()) {
                 if (version < 0) return@Canvas
-                val end = (count - shownBack.toInt()).coerceAtLeast(0)
+                // 記録が表示幅より短いうちは左から詰めて表示する
+                val end = maxOf(count - shownBack.toInt(), windowFrames)
                 val start = end - windowFrames
                 drawPitchTimeline(
                     { i -> if (i in 0 until count) history.data[i] else 0f }, null, start, end, p,

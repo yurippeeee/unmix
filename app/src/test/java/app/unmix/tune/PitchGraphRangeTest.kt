@@ -58,4 +58,13 @@ class PitchGraphRangeTest {
         val auto = PitchGraphLayout.compute({ i -> if (i in hz.indices) hz[i] else 0f }, null, 0, 6000, 380, 0, 2000)
         assertTrue(auto.hi - auto.lo in 14f..30f)
     }
+
+    /** 自動のとき、少しだけ歌った高い音（全体の5%程度）も切れない */
+    @Test
+    fun autoKeepsShortHighNotes() {
+        val notes = List(950) { 60f + (it % 8) } + List(50) { 75f }
+        val (lo, hi) = PitchGraphRange.compute(notes, 0)
+        println("auto with high notes: $lo..$hi")
+        assertTrue(lo <= 60f && hi >= 75f)
+    }
 }

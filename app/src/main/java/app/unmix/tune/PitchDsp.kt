@@ -546,7 +546,7 @@ data class NoteCheck(
 
 /**
  * 縦に表示する音程の範囲（下端, 上端）。
- * span = 0（自動）: たまの誤検出は無視して（5〜95%）、普段歌っている範囲＋余白。14〜30半音。
+ * span = 0（自動）: 歌った音がほぼ全部入るように（上下1%だけ除く。一瞬の誤検出は列のまとめで消えている）。14〜30半音。
  * span > 0: その半音数で固定。
  * どちらも focus（今の音）が必ず範囲に入るように縦の位置をずらす。
  */
@@ -589,10 +589,15 @@ fun compute(midis: List<Float>, span: Int = 0, focus: Float? = null): Pair<Float
         width = if (span > 0) span.toFloat() else 14f
         mid = focus ?: 64f
     } else {
-        val p5 = s[(s.size * 0.05).toInt()]
-        val p95 = s[(s.size * 0.95).toInt().coerceAtMost(s.size - 1)]
-        width = if (span > 0) span.toFloat() else (p95 - p5 + 4f).coerceIn(14f, 30f)
-        mid = s[s.size / 2]
+        val p1 = s[(s.size * 0.01).toInt()]
+        val p99 = s[(s.size * 0.99).toInt().coerceAtMost(s.size - 1)]
+        if (span > 0) {
+            width = span.toFloat()
+            mid = s[s.size / 2]
+        } else {
+            width = (p99 - p1 + 3f).coerceIn(14f, 30f)
+            mid = (p1 + p99) / 2   // 歌った範囲の真ん中（中央値だと片寄って端が切れる）
+        }
     }
     if (focus != null) {
         val margin = minOf(2f, width / 6)
