@@ -67,4 +67,33 @@ class PitchGraphRangeTest {
         println("auto with high notes: $lo..$hi")
         assertTrue(lo <= 60f && hi >= 75f)
     }
+
+    /** チェック中に表示幅がずれていっても、縦の範囲はほとんど変わらない（ガクガクしない） */
+    @Test
+    fun rangeStaysStableWhileWindowSlides() {
+        val rnd = java.util.Random(5)
+        val hz = FloatArray(6000)
+        var i = 0
+        while (i < hz.size) {
+            val m = 60f + rnd.nextInt(10)
+            repeat(40 + rnd.nextInt(60)) { if (i < hz.size) hz[i++] = PitchCorrector.midiToHz(m + 0.3f * kotlin.math.sin(i * 0.35f)) }
+            repeat(15) { if (i < hz.size) hz[i++] = 0f }
+        }
+        for (span in listOf(0, 18)) {
+            var prev: Pair<Float, Float>? = null
+            var changes = 0
+            var changesUnstable = 0
+            var prevRaw: Pair<Float, Float>? = null
+            for (end in 1500..6000 step 3) {   // 30ms ごとに描き直す想定
+                val l = PitchGraphLayout.compute({ k -> hz.getOrElse(k) { 0f } }, null, end - 1500, end, 380, span, null, prev)
+                if (prev != null && (l.lo != prev.first || l.hi != prev.second)) changes++
+                prev = l.lo to l.hi
+                val raw = PitchGraphLayout.compute({ k -> hz.getOrElse(k) { 0f } }, null, end - 1500, end, 380, span, null, null)
+                if (prevRaw != null && (raw.lo != prevRaw.first || raw.hi != prevRaw.second)) changesUnstable++
+                prevRaw = raw.lo to raw.hi
+            }
+            println("span $span: range changes $changes (without stabilizing $changesUnstable) over 1500 redraws")
+            assertTrue("span $span changes $changes", changes <= 5)
+        }
+    }
 }

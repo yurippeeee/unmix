@@ -551,6 +551,27 @@ data class NoteCheck(
  * どちらも focus（今の音）が必ず範囲に入るように縦の位置をずらす。
  */
 object PitchGraphRange {
+    /**
+     * 画面がガクガクしないよう、前の範囲で足りているあいだは前の範囲のまま使う。
+     * 固定幅: 今の音が前の範囲の内側（端から1半音以上）にあれば動かさない。
+     * 自動: 歌った音（上下1%除く）が前の範囲に入っていて、前の範囲が広すぎなければ動かさない。
+     */
+    fun stabilize(previous: Pair<Float, Float>?, next: Pair<Float, Float>, voiced: List<Float>, span: Int, focus: Float?): Pair<Float, Float> {
+        val (plo, phi) = previous ?: return next
+        if (plo.isNaN() || phi.isNaN()) return next
+        val pw = phi - plo
+        val nw = next.second - next.first
+        if (focus != null && (focus < plo + 1f || focus > phi - 1f)) return next
+        if (span > 0) return if (kotlin.math.abs(pw - span) < 0.01f) previous else next
+        if (voiced.isNotEmpty()) {
+            val s = voiced.sorted()
+            val p1 = s[(s.size * 0.01).toInt()]
+            val p99 = s[(s.size * 0.99).toInt().coerceAtMost(s.size - 1)]
+            if (p1 < plo || p99 > phi) return next
+        }
+        return if (pw <= nw + 6f && pw >= 14f) previous else next
+    }
+
     /** これ以上離れた隣どうしは線でつながない（誤検出の縦線や、音の切り替わり） */
     const val MAX_JUMP = 2.5f
 
@@ -618,7 +639,7 @@ class PitchGraphLayout(val lo: Float, val hi: Float, val cols: Int, val orig: Fl
     companion object {
         fun compute(
             hz: (Int) -> Float, tuned: ((Int) -> Float)?, startFrame: Int, endFrame: Int, cols: Int,
-            vSpanSemis: Int, headFrame: Int?,
+            vSpanSemis: Int, headFrame: Int?, previous: Pair<Float, Float>? = null,
         ): PitchGraphLayout {
             val frames = (endFrame - startFrame).coerceAtLeast(1)
             val orig = PitchGraphRange.columns(hz, startFrame, endFrame, cols)
@@ -627,7 +648,9 @@ class PitchGraphLayout(val lo: Float, val hi: Float, val cols: Int, val orig: Fl
                 val c = ((headFrame - startFrame).toLong() * cols / frames).toInt()
                 (c downTo maxOf(0, c - 25)).firstNotNullOfOrNull { k -> orig.getOrNull(k)?.takeIf { !it.isNaN() } }
             } else orig.lastOrNull { !it.isNaN() }
-            val (lo, hi) = PitchGraphRange.compute(orig.filter { !it.isNaN() }, vSpanSemis, focus)
+            val voiced = orig.filter { !it.isNaN() }
+            val next = PitchGraphRange.compute(voiced, vSpanSemis, focus)
+            val (lo, hi) = PitchGraphRange.stabilize(previous, next, voiced, vSpanSemis, focus)
             return PitchGraphLayout(lo, hi, cols, orig, tunedCols)
         }
     }

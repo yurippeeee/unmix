@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.nativeCanvas
@@ -268,9 +269,27 @@ internal fun ReverbControls(reverb: ReverbParams, onChange: (ReverbParams) -> Un
 /** 録音中・音程チェック中の表示 */
 @Composable
 private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, span: Int, vm: TuneViewModel) {
+    LiveCardContent(
+        live, params, windowSec, span, vm.liveHistory,
+        onStop = vm::stopLive, onClose = vm::closeLive, onRestart = { vm.startLive(false) },
+        onParams = vm::setParams, onWindow = vm::setGraphWindow, onSpan = vm::setGraphSpan,
+    )
+}
+
+/**
+ * 音程チェックの中身。表示が切り替わってもグラフの位置が動かないよう、上の表示エリアは高さ固定・1行。
+ * 音名が出るキーの選択は、普段はしまっておく。
+ */
+@Composable
+internal fun LiveCardContent(
+    live: LiveUi, params: TuneParams, windowSec: Int, span: Int, history: PitchHistory,
+    onStop: () -> Unit, onClose: () -> Unit, onRestart: () -> Unit,
+    onParams: (TuneParams) -> Unit, onWindow: (Int) -> Unit, onSpan: (Int) -> Unit,
+) {
     val good = Color(0xFF2E7D32)
     val warn = Color(0xFFF9A825)
     val bad = MaterialTheme.colorScheme.error
+    var showKey by remember { mutableStateOf(false) }
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -280,54 +299,50 @@ private fun LiveCard(live: LiveUi, params: TuneParams, windowSec: Int, span: Int
                         live.active -> "音程チェック中 ${formatSec(live.elapsedMs)}"
                         else -> "チェック結果（${formatSec(live.elapsedMs)}）"
                     },
-                    Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                    Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, maxLines = 1,
                     color = if (live.recording) bad else MaterialTheme.colorScheme.onSurface,
                 )
+                TextButton(onClick = { showKey = !showKey }) { Text(if (showKey) "キー ▲" else "キー ▼") }
                 if (live.active) {
-                    Button(onClick = vm::stopLive) { Text(if (live.recording) "■ 停止" else "終了") }
+                    Button(onClick = onStop) { Text(if (live.recording) "■ 停止" else "終了") }
                 } else {
-                    TextButton(onClick = vm::closeLive) { Text("閉じる") }
+                    TextButton(onClick = onClose) { Text("閉じる") }
                 }
             }
-            KeySelector(params) { vm.setParams(it) }
+            if (showKey) KeySelector(params, onParams)
 
-            if (live.active) {
-                val check = if (live.hz > 0) NoteCheck.of(live.hz, params.keyRoot, params.scale) else null
-                val color = when {
-                    check == null -> MaterialTheme.colorScheme.onSurfaceVariant
-                    !check.inKey -> bad
-                    kotlin.math.abs(check.cents) <= 15 -> good
-                    else -> warn
-                }
-                val c = check?.cents?.toInt() ?: 0
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(
-                        when {
-                            check == null -> "−"
-                            !check.inKey -> "キー外"
-                            kotlin.math.abs(c) <= 15 -> "ぴったり"
-                            c > 0 -> "高め"
-                            else -> "低め"
-                        },
-                        fontSize = 32.sp, fontWeight = FontWeight.Bold, color = color,
-                    )
-                    Text(
-                        when {
-                            check == null -> "声を出すと表示されます"
-                            !check.inKey -> "キーに入っていない音です"
-                            else -> "${if (c >= 0) "+" else ""}${c}セント"
-                        },
-                        style = MaterialTheme.typography.bodyLarge,
-                    )
-                }
-                CentsMeter(check?.cents, check?.inKey ?: true, Modifier.fillMaxWidth().height(28.dp))
+            // 判定の表示（高さ固定・1行。中身が変わってもグラフが動かない）
+            val check = if (live.active && live.hz > 0) NoteCheck.of(live.hz, params.keyRoot, params.scale) else null
+            val color = when {
+                check == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                !check.inKey -> bad
+                kotlin.math.abs(check.cents) <= 15 -> good
+                else -> warn
             }
-            WindowChips(windowSec, vm::setGraphWindow)
-            SpanChips(span, vm::setGraphSpan)
-            LiveGraph(vm.liveHistory, live.version, live.active, windowSec, span, params, Modifier.fillMaxWidth().height(360.dp))
+            val c = check?.cents?.toInt() ?: 0
+            Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    when {
+                        check == null -> "−"
+                        !check.inKey -> "キー外"
+                        kotlin.math.abs(c) <= 15 -> "ぴったり"
+                        c > 0 -> "高め"
+                        else -> "低め"
+                    },
+                    fontSize = 30.sp, fontWeight = FontWeight.Bold, color = color, maxLines = 1,
+                )
+                Text(
+                    if (check == null || !check.inKey) "" else "${if (c >= 0) "+" else ""}${c}セント",
+                    style = MaterialTheme.typography.bodyLarge, maxLines = 1,
+                )
+            }
+            CentsMeter(check?.cents, check?.inKey ?: true, Modifier.fillMaxWidth().height(28.dp))
+            WindowChips(windowSec, onWindow)
+            SpanChips(span, onSpan)
+            LiveGraph(history, live.version, live.active, windowSec, span, params, Modifier.fillMaxWidth().height(360.dp).testTag("liveGraph"))
             Text("緑の横線がキーの音（赤い太線が主音）。範囲外の音は上下の端に▲▼。左右にドラッグで前の部分を見られます", style = MaterialTheme.typography.bodySmall)
             if (!live.active) {
-                OutlinedButton(onClick = { vm.startLive(false) }) { Text("もう一度チェックする") }
+                OutlinedButton(onClick = onRestart) { Text("もう一度チェックする") }
             }
         }
     }
@@ -376,6 +391,7 @@ internal fun CentsMeter(cents: Float?, inKey: Boolean, modifier: Modifier) {
 @Composable
 internal fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, windowSec: Int, span: Int, p: TuneParams, modifier: Modifier) {
     var back by remember { mutableStateOf(0f) }   // 右端が最新から何フレーム前か
+    val rangeHolder = remember(span, windowSec) { floatArrayOf(Float.NaN, Float.NaN) }
     val count = history.count
     val windowFrames = if (windowSec == 0) maxOf(count, 500) else windowSec * 100
     val maxBack = (count - windowFrames).coerceAtLeast(0).toFloat()
@@ -395,6 +411,7 @@ internal fun LiveGraph(history: PitchHistory, version: Int, active: Boolean, win
                 drawPitchTimeline(
                     { i -> if (i in 0 until count) history.data[i] else 0f }, null, start, end, p,
                     gridColor, scaleColor, curveColor, Color.Transparent, textColor, headAt = null, vSpan = span,
+                    rangeHolder = rangeHolder,
                 )
             }
         }
@@ -417,12 +434,15 @@ private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawPitchTimeline(
     hz: (Int) -> Float, tuned: ((Int) -> Float)?, start: Int, end: Int, p: TuneParams,
     grid: Color, scaleLine: Color, curve: Color, tunedColor: Color, label: Color, headAt: Int?, vSpan: Int = 0,
     tonicLine: Color = Color(0xFFE53935),
+    rangeHolder: FloatArray? = null,   // 前回の縦の範囲（ガクガク防止。描くたびに更新）
 ) {
     val w = size.width
     val h = size.height - 14.dp.toPx()   // 下は時間の目盛り
     val frames = (end - start).coerceAtLeast(1)   // 横の範囲（フレーム数）
     // 横1列（約2px）ごと。縦の範囲（vSpan 半音）と列の値は共通の計算（PitchGraphLayout）で決める
-    val layout = PitchGraphLayout.compute(hz, tuned, start, end, (w / 2f).toInt().coerceAtLeast(10), vSpan, headAt)
+    val prev = rangeHolder?.let { if (it[0].isNaN()) null else it[0] to it[1] }
+    val layout = PitchGraphLayout.compute(hz, tuned, start, end, (w / 2f).toInt().coerceAtLeast(10), vSpan, headAt, prev)
+    rangeHolder?.let { it[0] = layout.lo; it[1] = layout.hi }
     val cols = layout.cols
     val orig = layout.orig
     val tunedCols = layout.tuned
@@ -501,6 +521,7 @@ private fun formatSec(ms: Long): String {
 internal fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p: TuneParams, windowSec: Int, span: Int, modifier: Modifier) {
     val orig = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
     val tuned = MaterialTheme.colorScheme.primary
+    val rangeHolder = remember(span, windowSec) { floatArrayOf(Float.NaN, Float.NaN) }
     Canvas(modifier) {
         val center = (positionMs / 10).toInt()
         val (start, end) = if (windowSec == 0) 0 to f0.size else {
@@ -510,7 +531,7 @@ internal fun PitchGraph(f0: FloatArray, ratios: FloatArray?, positionMs: Long, p
         drawPitchTimeline(
             { i -> if (i in f0.indices) f0[i] else 0f },
             ratios?.let { r -> { i: Int -> if (i in f0.indices && f0[i] > 0) f0[i] * r[i] else 0f } },
-            start, end, p, gridColor, scaleColor, orig, tuned, textColor, headAt = center, vSpan = span,
+            start, end, p, gridColor, scaleColor, orig, tuned, textColor, headAt = center, vSpan = span, rangeHolder = rangeHolder,
         )
     }
 }
