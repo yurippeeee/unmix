@@ -11,10 +11,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.test.captureToImage
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.activity.ComponentActivity
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.unit.dp
 import org.junit.Rule
@@ -35,7 +34,7 @@ import kotlin.math.sin
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], qualifiers = "w400dp-h900dp-xxhdpi")
 class GraphScreenshotTest {
-    @get:Rule val compose = createComposeRule()
+    @get:Rule val compose = createAndroidComposeRule<ComponentActivity>()
 
     /** 30秒分の歌っぽい音程（Bメジャーの音を 0.3〜1秒ずつ、ビブラート・しゃくり・息継ぎ・たまに誤検出） */
     private fun singing(): FloatArray {
@@ -61,7 +60,15 @@ class GraphScreenshotTest {
     }
 
     private fun shot(name: String) {
-        val bmp = compose.onNodeWithTag("shot").captureToImage().asAndroidBitmap()
+        // 画面全体を Bitmap に描いて、対象の部品の範囲を切り出す
+        val bounds = compose.onNodeWithTag("shot").fetchSemanticsNode().boundsInRoot
+        val root = compose.activity.window.decorView
+        val full = Bitmap.createBitmap(root.width, root.height, Bitmap.Config.ARGB_8888)
+        root.draw(android.graphics.Canvas(full))
+        val bmp = Bitmap.createBitmap(
+            full, bounds.left.toInt().coerceAtLeast(0), bounds.top.toInt().coerceAtLeast(0),
+            bounds.width.toInt().coerceAtMost(full.width), bounds.height.toInt().coerceAtMost(full.height),
+        )
         val dir = File("build/screenshots").apply { mkdirs() }
         File(dir, "$name.png").outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
     }
