@@ -89,6 +89,13 @@ class VideoViewModel(app: Application) : AndroidViewModel(app) {
             val name = "弾き語り " + java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date())
             setVideo(name) { recordingFile.renameTo(rawVideo) || run { recordingFile.copyTo(rawVideo, true); recordingFile.delete() } }
             _state.update { it.copy(cameraOpen = false) }
+            // 撮影したそのままの動画を「ムービー/Unmix」に自動保存
+            viewModelScope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    app.unmix.audio.MediaSaver.saveVideo(ctx, rawVideo, app.unmix.audio.MediaSaver.safeName(name) + ".mp4")
+                }
+                if (saved != null) showMessage("撮影した動画を保存しました（$saved）")
+            }
         } else {
             showMessage("撮影に失敗しました" + (error?.let { ": $it" } ?: ""))
         }
@@ -260,6 +267,19 @@ class VideoViewModel(app: Application) : AndroidViewModel(app) {
             showMessage(if (ok) "保存しました" else "保存に失敗しました")
         }
     }
+
+    /** 元の動画（加工前）を保存 */
+    fun saveOriginalTo(uri: Uri) {
+        viewModelScope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { ctx.contentResolver.openOutputStream(uri)!!.use { out -> rawVideo.inputStream().use { it.copyTo(out) } } }.isSuccess
+            }
+            showMessage(if (ok) "元の動画を保存しました" else "保存に失敗しました")
+        }
+    }
+
+    fun suggestedOriginalName(): String =
+        app.unmix.audio.MediaSaver.safeName((_state.value.videoName ?: "video").substringBeforeLast('.')) + ".mp4"
 
     fun suggestedName(): String {
         val base = (_state.value.videoName ?: "unmix").substringBeforeLast('.').replace(Regex("[\\\\/:*?\"<>| ]"), "_")

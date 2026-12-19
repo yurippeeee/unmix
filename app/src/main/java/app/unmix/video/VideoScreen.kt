@@ -73,6 +73,7 @@ fun VideoContent(vm: VideoViewModel, snackbar: SnackbarHostState) {
 
     val pickVideo = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::onVideoPicked) }
     val saveFile = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { it?.let(vm::saveTo) }
+    val saveOriginal = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { it?.let(vm::saveOriginalTo) }
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { res ->
         if (res.values.all { it }) vm.openCamera(true) else vm.showMessage("カメラとマイクの許可が必要です")
     }
@@ -111,6 +112,10 @@ fun VideoContent(vm: VideoViewModel, snackbar: SnackbarHostState) {
     }
 
     if (!s.hasVideo || s.cameraOpen) return
+
+    OutlinedButton(onClick = { saveOriginal.launch(vm.suggestedOriginalName()) }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+        Text("元の動画（加工前）をそのまま保存")
+    }
 
     // 2. 分離
     Card(Modifier.fillMaxWidth()) {

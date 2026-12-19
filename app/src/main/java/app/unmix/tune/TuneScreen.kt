@@ -78,6 +78,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
     val pickSeparate = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { it?.let(vm::separateFile) }
     val saveMix = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { it?.let(vm::saveMix) }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { it?.let(vm::saveTo) }
+    val saveOriginal = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { it?.let(vm::saveOriginal) }
     val busy = s.busy != null
     val ctx = LocalContext.current
     var pendingRecord by remember { mutableStateOf<Boolean?>(null) }
@@ -104,6 +105,11 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                 OutlinedButton(onClick = { pick.launch(AUDIO_TYPES) }, enabled = !busy) { Text("ファイルを選ぶ") }
                 OutlinedButton(onClick = vm::useSeparatedVocals, enabled = !busy && s.vocalsAvailable) {
                     Text("分離したボーカル")
+                }
+            }
+            if (s.lastRecordingAvailable) {
+                OutlinedButton(onClick = { saveOriginal.launch(vm.suggestedOriginalName()) }, enabled = !busy) {
+                    Text("最後の録音をそのまま保存（WAV）")
                 }
             }
             Text("弾き語り：声とギターを分離 → 声だけ補正 → ギターと合わせて保存", style = MaterialTheme.typography.bodySmall)

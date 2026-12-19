@@ -230,6 +230,13 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
             val name = "録音 " + java.text.SimpleDateFormat("M/d HH:mm", java.util.Locale.JAPAN).format(java.util.Date())
             runCatching { engine.keepRecording(recFile, name) }
             _state.update { it.copy(lastRecordingAvailable = true) }
+            // 録音したそのままの音声を「ミュージック/Unmix」に自動保存
+            val ctx = getApplication<Application>()
+            val fileName = app.unmix.audio.MediaSaver.safeName(name) + ".wav"
+            viewModelScope.launch {
+                val saved = withContext(Dispatchers.IO) { app.unmix.audio.MediaSaver.saveAudio(ctx, engine.lastRecording, fileName) }
+                if (saved != null) showMessage("録音を保存しました（$saved）")
+            }
             loadSource { engine.useWav(recFile, name) }
         }
     }
@@ -363,6 +370,21 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
         }
         _state.update { it.copy(message = if (ok) "保存しました" else "保存に失敗しました") }
     }
+
+    /** 録音したそのままの音声を保存 */
+    fun saveOriginal(uri: Uri) = viewModelScope.launch {
+        val ok = withContext(Dispatchers.IO) {
+            runCatching {
+                getApplication<Application>().contentResolver.openOutputStream(uri)!!.use { out ->
+                    engine.lastRecording.inputStream().use { it.copyTo(out) }
+                }
+            }.isSuccess
+        }
+        _state.update { it.copy(message = if (ok) "録音を保存しました" else "保存に失敗しました") }
+    }
+
+    fun suggestedOriginalName(): String =
+        app.unmix.audio.MediaSaver.safeName(engine.lastRecordingName ?: "録音") + ".wav"
 
     fun suggestedName(): String =
         (_state.value.sourceName?.substringBeforeLast('.')?.substringBefore('（') ?: "voice") + "_tuned.wav"
