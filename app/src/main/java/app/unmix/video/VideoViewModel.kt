@@ -67,6 +67,18 @@ class VideoViewModel(app: Application) : AndroidViewModel(app) {
                     prepared = f0 != null, exported = outVideo.takeIf { f -> f.exists() },
                 )
             }
+            // 前の版で解析した結果は使わず、今の検出方法で解析し直す
+            if (f0 == null && engine.accompWav.exists() && engine.needsReanalysis) {
+                engine.invalidateAnalysis()
+                _state.update { it.copy(busy = "音程を解析し直し中", progress = 0) }
+                viewModelScope.launch {
+                    val r = withContext(Dispatchers.Default) {
+                        runCatching { engine.analyze { p -> _state.update { s -> s.copy(progress = (p * 100).toInt()) } } }
+                    }
+                    r.onSuccess { f0 = it }
+                    _state.update { it.copy(busy = null, prepared = r.isSuccess) }
+                }
+            }
         }
     }
 

@@ -20,6 +20,9 @@ const val HOP = 441
  * 張り上げた声で起きやすいオクターブ・5度の誤検出を抑える。
  */
 object PitchDetector {
+    /** 検出方法を変えたら上げる（保存した解析結果を作り直すため） */
+    const val VERSION = 5
+
     private const val DS = 4                       // 11025Hz に間引いて計算
     private const val DS_RATE = SAMPLE_RATE / DS
     private const val WINDOW = 512

@@ -105,13 +105,34 @@ class TuneEngine(context: Context, dirName: String = "tune") {
         val frames = readSamples { buf, n -> for (i in 0 until n) ds.push((buf[2 * i] + buf[2 * i + 1]) / 65536f) }
         val f0 = PitchDetector.detect(ds.result(), frames, onProgress)
         DataOutputStream(f0File.outputStream().buffered()).use { o ->
+            o.writeInt(F0_MAGIC); o.writeInt(PitchDetector.VERSION)
             o.writeInt(f0.size); f0.forEach { o.writeFloat(it) }
         }
         return f0
     }
 
+    /** 保存した解析結果。古い検出方法で作ったものは使わない（null を返す） */
     fun loadF0(): FloatArray? = f0File.takeIf { it.exists() && sourceWav.exists() }?.let { f ->
-        DataInputStream(f.inputStream().buffered()).use { i -> FloatArray(i.readInt()) { i.readFloat() } }
+        runCatching {
+            DataInputStream(f.inputStream().buffered()).use { i ->
+                if (i.readInt() != F0_MAGIC || i.readInt() != PitchDetector.VERSION) return@let null
+                FloatArray(i.readInt()) { i.readFloat() }
+            }
+        }.getOrNull()
+    }
+
+    /** 歌声はあるのに解析結果が無い・古い */
+    val needsReanalysis: Boolean get() = sourceWav.exists() && loadF0() == null
+
+    /** 古い解析結果と、それで作った補正後のファイルを捨てる */
+    fun invalidateAnalysis() {
+        f0File.delete()
+        tunedWav.delete()
+    }
+
+    companion object {
+        private const val F0_MAGIC = 0x55463046 // "UF0F"
+    }
     }
 
     /** 補正して tuned.wav を作る */

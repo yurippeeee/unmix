@@ -121,6 +121,6 @@ class StemPlayer(files: List<File>) {
     }
 
     companion object {
-        private const val CHUNK = 2048
+        private const val CHUNK = 1024
     }
 }

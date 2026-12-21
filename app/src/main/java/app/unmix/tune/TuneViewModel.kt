@@ -75,6 +75,11 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
             }
             updatePreview()
             rebuildPlayer()
+        } else if (engine.needsReanalysis) {
+            // 前の版で解析した結果は使わず、今の検出方法で解析し直す（補正後のファイルも作り直してもらう）
+            engine.invalidateAnalysis()
+            loadSource { }
+            showMessage("アプリの更新で音程の検出が変わったので、解析し直しました。もう一度「補正・エフェクトをかける」を押してください")
         }
         refreshVocals()
         _state.update { it.copy(lastRecordingAvailable = engine.lastRecording.exists()) }
