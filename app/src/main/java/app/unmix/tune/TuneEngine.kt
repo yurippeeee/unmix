@@ -133,7 +133,6 @@ class TuneEngine(context: Context, dirName: String = "tune") {
     companion object {
         private const val F0_MAGIC = 0x55463046 // "UF0F"
     }
-    }
 
     /** 補正して tuned.wav を作る */
     fun render(f0: FloatArray, params: TuneParams, reverbParams: ReverbParams, onProgress: (Float) -> Unit) {
