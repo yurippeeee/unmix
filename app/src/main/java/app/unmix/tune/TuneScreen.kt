@@ -203,6 +203,7 @@ fun TuneContent(vm: TuneViewModel, snackbar: SnackbarHostState) {
                     modifier = Modifier.weight(1f),
                 )
             }
+            s.outputInfo?.let { Text("出力: $it（グラフは実際に聞こえている位置に合わせて表示）", style = MaterialTheme.typography.bodySmall) }
             WindowChips(s.graphWindowSec, vm::setGraphWindow)
             SpanChips(s.graphSpan, vm::setGraphSpan)
             PitchGraph(f0, s.ratios, s.positionMs, s.params, s.graphWindowSec, s.graphSpan, Modifier.fillMaxWidth().height(320.dp).clipToBounds())

@@ -73,6 +73,7 @@ fun ToolsContent(vm: ToolsViewModel, snackbar: SnackbarHostState) {
     val ctx = LocalContext.current
     LaunchedEffect(s.message) { s.message?.let { snackbar.showSnackbar(it); vm.clearMessage() } }
     DisposableEffect(Unit) { onDispose { vm.onLeave() } }
+    LaunchedEffect(Unit) { vm.warmUp() }
     val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
         if (ok) vm.startMic() else vm.showMessage("マイクの許可が必要です")
     }
@@ -332,6 +333,7 @@ private fun PianoCard(s: ToolsUiState, vm: ToolsViewModel) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             KeyScaleControls(s, vm)
             Text("鍵盤をタップすると音が鳴ります（横にスクロール）。赤 = 主音、青 = スケールの音", style = MaterialTheme.typography.bodySmall)
+            s.outputInfo?.let { Text("出力: $it", style = MaterialTheme.typography.bodySmall) }
             val whites = (PIANO_LOW..PIANO_HIGH).filter { Math.floorMod(it, 12) in intArrayOf(0, 2, 4, 5, 7, 9, 11) }
             val keyW = 44.dp
             val scroll = rememberScrollState()
@@ -465,6 +467,7 @@ private fun FretCard(s: ToolsUiState, vm: ToolsViewModel) {
             KeyScaleControls(s, vm)
             TuningControls(s, vm)
             Text("上が1弦、下が6弦。左端は開放弦。タップで音が鳴ります。赤 = 主音", style = MaterialTheme.typography.bodySmall)
+            s.outputInfo?.let { Text("出力: $it", style = MaterialTheme.typography.bodySmall) }
             val fretW = 58.dp
             val nutW = 40.dp
             Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {

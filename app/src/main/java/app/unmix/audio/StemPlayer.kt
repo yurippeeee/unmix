@@ -50,6 +50,12 @@ class StemPlayer(files: List<File>) {
 
     var onEnded: (() -> Unit)? = null
 
+    /** 出力先と遅れ（画面表示用） */
+    @Volatile var outputInfo: String? = null
+        private set
+    private val infoTs = android.media.AudioTimestamp()
+    private var lastInfoAt = 0L
+
     private val track: AudioTrack = AudioTrack.Builder()
         .setAudioAttributes(
             AudioAttributes.Builder()
@@ -152,6 +158,11 @@ class StemPlayer(files: List<File>) {
             for (i in 0 until n * 2) mix[i] = mix[i].coerceIn(-1f, 1f)
             val w = track.write(mix, 0, n * 2, AudioTrack.WRITE_BLOCKING)
             if (w > 0) written += w / 2
+            val now = System.currentTimeMillis()
+            if (now - lastInfoAt > 500) {
+                lastInfoAt = now
+                outputInfo = OutputInfo.describe(track, written, infoTs, AudioDecoder.TARGET_RATE)
+            }
             // 書き込み中にシークされていたら、そちらを優先する
             if (writePos == pos) writePos = pos + n
         }

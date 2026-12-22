@@ -59,6 +59,7 @@ data class ToolsUiState(
     val labelMode: LabelMode = LabelMode.NOTE,
     val lastPressed: Int = -1,       // 最後にタップした音（MIDI）
     val tuning: List<Int> = GuitarTuning.STANDARD.midis.toList(),   // 1弦→6弦
+    val outputInfo: String? = null,   // 出力先と遅れ（ピアノ・指板）
 )
 
 class ToolsViewModel(app: Application) : AndroidViewModel(app) {
@@ -81,6 +82,12 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
         if (m != _state.value.mode) { stopMic(); stopMetronome(); stopSynth() }
         pausePlayer()
         _state.update { it.copy(mode = m) }
+        warmUp()
+    }
+
+    /** ピアノ・指板を開いたら、すぐ鳴らせるよう音の出口を先に開けておく（Bluetooth の立ち上がり待ちを防ぐ） */
+    fun warmUp() {
+        if (_state.value.mode == ToolMode.PIANO || _state.value.mode == ToolMode.FRET) startSynth()
     }
 
     fun setSpecFromFile(file: Boolean) {
@@ -409,23 +416,34 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
     private fun startSynth() {
         if (synthRunning) return
         val minBuf = android.media.AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_FLOAT)
+        // ゲーム用の出口（音楽用より、ためてから鳴らす量が少ない）
         val track = android.media.AudioTrack.Builder()
-            .setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_MEDIA)
-                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_MUSIC).build())
+            .setAudioAttributes(android.media.AudioAttributes.Builder().setUsage(android.media.AudioAttributes.USAGE_GAME)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
             .setAudioFormat(AudioFormat.Builder().setEncoding(AudioFormat.ENCODING_PCM_FLOAT).setSampleRate(RATE)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build())
             .setTransferMode(android.media.AudioTrack.MODE_STREAM)
-            .setBufferSizeInBytes(maxOf(minBuf, 1024 * 4))
+            .setBufferSizeInBytes(maxOf(minBuf, 512 * 4))
             .setPerformanceMode(android.media.AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
         synthRunning = true
         track.play()
         synthThread = Thread({
-            val buf = FloatArray(256)
+            val buf = FloatArray(128)
+            val ts = android.media.AudioTimestamp()
+            var written = 0L
+            var lastInfo = 0L
             try {
                 while (synthRunning) {
                     synth.render(buf, buf.size)
-                    track.write(buf, 0, buf.size, android.media.AudioTrack.WRITE_BLOCKING)
+                    val w = track.write(buf, 0, buf.size, android.media.AudioTrack.WRITE_BLOCKING)
+                    if (w > 0) written += w
+                    val now = System.currentTimeMillis()
+                    if (now - lastInfo > 500) {
+                        lastInfo = now
+                        val info = app.unmix.audio.OutputInfo.describe(track, written, ts, RATE)
+                        _state.update { it.copy(outputInfo = info) }
+                    }
                 }
             } finally {
                 track.pause(); track.flush(); track.release()

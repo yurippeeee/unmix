@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.exp
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /** スケール（主音からの半音数） */
 enum class MusicScale(val label: String, val intervals: IntArray) {
@@ -87,20 +88,41 @@ class NoteSynth(private val sampleRate: Int = 44100) {
 
     private abstract class Voice { var done = false; abstract fun next(): Float }
 
+    /**
+     * ピアノっぽい減衰音。各倍音を「回転させるだけ」で作り、sin/exp を毎サンプル計算しない（軽い）。
+     */
     private inner class PianoVoice(midi: Int) : Voice() {
         private val f = 440.0 * 2.0.pow((midi - 69) / 12.0)
-        private var t = 0
+        private val nh = 5
+        private val amps = floatArrayOf(1f, 0.5f, 0.25f, 0.12f, 0.06f)
+        private val cosW = FloatArray(nh) { kotlin.math.cos(2 * PI * f * (it + 1) / sampleRate).toFloat() }
+        private val sinW = FloatArray(nh) { sin(2 * PI * f * (it + 1) / sampleRate).toFloat() }
+        private val x = FloatArray(nh) { 1f }      // 回転するベクトル（cos 成分）
+        private val y = FloatArray(nh)            // （sin 成分）
+        private val hDecay = FloatArray(nh) { exp(-(it + 1) * 0.8 / sampleRate).toFloat() }
+        private val hAmp = amps.copyOf()
         private val decay = 1.2 + 2.0 * (1 - (midi - 36).coerceIn(0, 60) / 60.0) // 低い音ほど長く
+        private val envDecay = exp(-2.5 / decay / sampleRate).toFloat()
+        private var env = 1f
+        private var t = 0
+
         override fun next(): Float {
-            val time = t.toDouble() / sampleRate
-            val env = (if (t < 200) t / 200.0 else 1.0) * exp(-time / decay * 2.5)
-            var v = 0.0
-            val amps = doubleArrayOf(1.0, 0.5, 0.25, 0.12, 0.06)
-            for (h in amps.indices) v += amps[h] * exp(-time * (h + 1) * 0.8) * sin(2 * PI * f * (h + 1) * time)
+            var v = 0f
+            for (h in 0 until nh) {
+                val nx = x[h] * cosW[h] - y[h] * sinW[h]
+                val ny = x[h] * sinW[h] + y[h] * cosW[h]
+                x[h] = nx; y[h] = ny
+                v += hAmp[h] * ny
+                hAmp[h] *= hDecay[h]
+            }
+            if (t and 1023 == 0) for (h in 0 until nh) {   // 丸め誤差で大きさがずれないよう、ときどき長さを1に戻す
+                val r = sqrt(x[h] * x[h] + y[h] * y[h]); x[h] /= r; y[h] /= r
+            }
+            val attack = if (t < 200) t / 200f else 1f
+            env *= envDecay
             t++
-            // 立ち上がり中（env が 0 から増えている間）は止めない
-            if (t > 200 && env < 0.0005) done = true
-            return (v * env * 0.25).toFloat()
+            if (t > 200 && env < 0.0005f) done = true
+            return v * env * attack * 0.25f
         }
     }
 

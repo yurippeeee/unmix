@@ -57,6 +57,7 @@ data class TuneUiState(
     val withAccomp: Boolean = true,       // 伴奏と合わせて聴く
     val vocalGainDb: Float = 0f,
     val lastRecordingAvailable: Boolean = false,
+    val outputInfo: String? = null,
 )
 
 class TuneViewModel(app: Application) : AndroidViewModel(app) {
@@ -362,7 +363,7 @@ class TuneViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun updatePos() {
         val p = player ?: return
-        _state.update { it.copy(isPlaying = p.isPlaying, positionMs = p.positionFrames * 1000 / SAMPLE_RATE) }
+        _state.update { it.copy(isPlaying = p.isPlaying, positionMs = p.positionFrames * 1000 / SAMPLE_RATE, outputInfo = p.outputInfo ?: it.outputInfo) }
     }
 
     fun saveTo(uri: Uri) = viewModelScope.launch {
