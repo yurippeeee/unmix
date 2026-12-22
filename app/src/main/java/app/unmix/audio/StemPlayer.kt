@@ -18,10 +18,35 @@ class StemPlayer(files: List<File>) {
     private val muted = BooleanArray(files.size)
     private val gains = FloatArray(files.size) { 1f }
 
-    @Volatile var positionFrames: Long = 0L
-        private set
+    /** 次に書き込むファイル上の位置 */
+    @Volatile private var writePos: Long = 0L
+    /** 止まっているときの位置 */
+    @Volatile private var idlePos: Long = 0L
     @Volatile var isPlaying = false
         private set
+    private val clock = PlaybackClock()
+    private val ts = android.media.AudioTimestamp()
+    /** トラックに書き込んだ総フレーム数（トラック上の位置） */
+    @Volatile private var written = 0L
+
+    /**
+     * いま耳に届いている位置。スピーカーに送った位置ではなく、Android が教えてくれる「実際に出ている位置」から求める
+     * （送ってためている分や Bluetooth の遅れでグラフが先に進まないように）。
+     */
+    val positionFrames: Long
+        get() = if (!isPlaying) idlePos else heardPosition()
+
+    private fun heardPosition(): Long {
+        val played = synchronized(ts) {
+            if (runCatching { track.getTimestamp(ts) }.getOrDefault(false) && ts.nanoTime > 0) {
+                ts.framePosition + (System.nanoTime() - ts.nanoTime) * AudioDecoder.TARGET_RATE / 1_000_000_000L
+            } else {
+                runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+            }
+        }
+        val f = clock.fileAt(played.coerceIn(0, written)) ?: return idlePos
+        return f.coerceIn(0, minOf(totalFrames, writePos))
+    }
 
     var onEnded: (() -> Unit)? = null
 
@@ -62,7 +87,12 @@ class StemPlayer(files: List<File>) {
 
     fun play() {
         if (isPlaying) return
-        if (positionFrames >= totalFrames) positionFrames = 0
+        if (idlePos >= totalFrames) idlePos = 0
+        writePos = idlePos
+        // flush 後のトラック上の位置から数え直す
+        written = runCatching { track.playbackHeadPosition.toLong() and 0xFFFFFFFFL }.getOrDefault(0L)
+        clock.reset()
+        clock.mark(written, writePos)
         isPlaying = true
         track.play()
         thread = Thread(::loop, "StemPlayer").also { it.start() }
@@ -70,15 +100,19 @@ class StemPlayer(files: List<File>) {
 
     fun pause() {
         if (!isPlaying) return
+        val heard = heardPosition()   // 聞こえていた位置で止める（送ってためていた分は捨てる）
         isPlaying = false
         thread?.join()
         thread = null
         track.pause()
         track.flush()
+        idlePos = heard
     }
 
     fun seekTo(frame: Long) {
-        positionFrames = frame.coerceIn(0, totalFrames)
+        val f = frame.coerceIn(0, totalFrames)
+        idlePos = f
+        writePos = f
     }
 
     fun release() {
@@ -91,15 +125,17 @@ class StemPlayer(files: List<File>) {
         val raw = ByteBuffer.allocate(CHUNK * 4).order(ByteOrder.LITTLE_ENDIAN)
         val mix = FloatArray(CHUNK * 2)
         while (isPlaying) {
-            val pos = positionFrames
+            val pos = writePos
             val n = minOf(CHUNK.toLong(), totalFrames - pos).toInt()
             if (n <= 0) {
                 isPlaying = false
                 track.stop()
-                positionFrames = 0
+                idlePos = 0
+                writePos = 0
                 onEnded?.invoke()
                 return
             }
+            clock.mark(written, pos)
             mix.fill(0f, 0, n * 2)
             val mutedNow = synchronized(this) { muted.copyOf() }
             val gainsNow = synchronized(this) { gains.copyOf() }
@@ -114,9 +150,10 @@ class StemPlayer(files: List<File>) {
                 for (i in 0 until minOf(n * 2, sb.remaining())) mix[i] += sb.get(i) * g
             }
             for (i in 0 until n * 2) mix[i] = mix[i].coerceIn(-1f, 1f)
-            track.write(mix, 0, n * 2, AudioTrack.WRITE_BLOCKING)
+            val w = track.write(mix, 0, n * 2, AudioTrack.WRITE_BLOCKING)
+            if (w > 0) written += w / 2
             // 書き込み中にシークされていたら、そちらを優先する
-            if (positionFrames == pos) positionFrames = pos + n
+            if (writePos == pos) writePos = pos + n
         }
     }
 
