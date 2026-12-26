@@ -1,5 +1,6 @@
 package app.unmix.split
 
+import app.unmix.audio.PtsTimeline
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
@@ -37,13 +38,13 @@ object SplitCore {
  * 2時間でも数MB なのでメモリに置ける。
  */
 class Envelope {
-    private var peaks = FloatArray(1 shl 16)
-    private var rms = FloatArray(1 shl 15)
+    @Volatile private var peaks = FloatArray(1 shl 16)
+    @Volatile private var rms = FloatArray(1 shl 15)
     @Volatile var peakCount = 0
         private set
-    private var rmsCount = 0
+    @Volatile private var rmsCount = 0
 
-    // 作成中の状態
+    // 作成中の状態（単一デコードスレッドからのみ書き込み）
     private var srcPos = 0L
     private var curPeak = 0f
     private var curSum = 0.0
@@ -60,10 +61,16 @@ class Envelope {
             for (c in 0 until minOf(channels, 2)) v = maxOf(v, kotlin.math.abs(pcm[i * channels + c].toInt()))
             val a = v / 32768f
             val pb = srcPos * PEAK_HZ / sampleRate
-            if (pb != peakBin) { addPeak(curPeak); curPeak = 0f; peakBin = pb }
+            if (pb > peakBin) {
+                addPeak(curPeak); curPeak = 0f; peakBin++
+                while (peakBin < pb) { addPeak(0f); peakBin++ }
+            }
             if (a > curPeak) curPeak = a
             val rb = srcPos * RMS_HZ / sampleRate
-            if (rb != rmsBin) { addRms(if (curN > 0) sqrt(curSum / curN).toFloat() else 0f); curSum = 0.0; curN = 0; rmsBin = rb }
+            if (rb > rmsBin) {
+                addRms(if (curN > 0) sqrt(curSum / curN).toFloat() else 0f); curSum = 0.0; curN = 0; rmsBin++
+                while (rmsBin < rb) { addRms(0f); rmsBin++ }
+            }
             curSum += (a * a).toDouble(); curN++
             srcPos++
         }
@@ -75,14 +82,23 @@ class Envelope {
     }
 
     private fun addPeak(v: Float) {
-        if (peakCount == peaks.size) peaks = peaks.copyOf(peaks.size * 2)
-        peaks[peakCount] = v
+        var arr = peaks
+        if (peakCount == arr.size) {
+            arr = arr.copyOf(arr.size * 2)
+            peaks = arr
+        }
+        arr[peakCount] = v
         peakCount++
     }
 
     private fun addRms(v: Float) {
-        if (rmsCount == rms.size) rms = rms.copyOf(rms.size * 2)
-        rms[rmsCount++] = v
+        var arr = rms
+        if (rmsCount == arr.size) {
+            arr = arr.copyOf(arr.size * 2)
+            rms = arr
+        }
+        arr[rmsCount] = v
+        rmsCount++
     }
 
     /** 全体 total フレームを bins 個に分けた波形（未作成の部分は 0） */
@@ -92,13 +108,14 @@ class Envelope {
     fun window(from: Long, to: Long, bins: Int): FloatArray {
         val out = FloatArray(bins)
         if (to <= from) return out
-        val n = peakCount
+        val p = peaks
+        val n = minOf(peakCount, p.size)
         for (b in 0 until bins) {
             val a = ((from + (to - from) * b / bins) * PEAK_HZ / SplitCore.RATE)
             val e = maxOf(a + 1, (from + (to - from) * (b + 1) / bins) * PEAK_HZ / SplitCore.RATE)
             var m = 0f
             var k = maxOf(0L, a)
-            while (k < e && k < n) { if (peaks[k.toInt()] > m) m = peaks[k.toInt()]; k++ }
+            while (k < e && k < n) { if (p[k.toInt()] > m) m = p[k.toInt()]; k++ }
             out[b] = m
         }
         return out
@@ -110,35 +127,57 @@ class Envelope {
 
     /** around の前後 radius フレームで一番音が小さい位置（10ms 単位）。波形未作成なら around のまま */
     fun quietestNear(around: Long, radius: Long): Long {
+        val r = rms
+        val count = minOf(rmsCount, r.size)
         val a = maxOf(0L, (around - radius) * RMS_HZ / SplitCore.RATE)
-        val b = minOf(rmsCount.toLong(), (around + radius) * RMS_HZ / SplitCore.RATE + 1)
+        val b = minOf(count.toLong(), (around + radius) * RMS_HZ / SplitCore.RATE + 1)
         if (b <= a) return around
         var best = around
         var bestScore = Float.MAX_VALUE
         for (k in a until b) {
             val center = (k * SplitCore.RATE / RMS_HZ) + SplitCore.RATE / RMS_HZ / 2
             val dist = kotlin.math.abs(center - around).toFloat() / radius
-            val score = rms[k.toInt()] * (1 + 0.2f * dist)
+            val score = r[k.toInt()] * (1 + 0.2f * dist)
             if (score < bestScore) { bestScore = score; best = center }
         }
         return best
     }
 
-    fun save(f: File) = DataOutputStream(f.outputStream().buffered()).use { o ->
-        o.writeInt(peakCount); for (i in 0 until peakCount) o.writeFloat(peaks[i])
-        o.writeInt(rmsCount); for (i in 0 until rmsCount) o.writeFloat(rms[i])
+    data class Cache(val envelope: Envelope, val totalFrames44: Long, val timeline: PtsTimeline)
+
+    fun save(f: File, totalFrames44: Long, timeline: PtsTimeline = PtsTimeline()) {
+        DataOutputStream(f.outputStream().buffered()).use { o ->
+            o.writeInt(CACHE_MAGIC)
+            o.writeInt(CACHE_VERSION)
+            o.writeLong(totalFrames44)
+            val p = peaks; val pn = minOf(peakCount, p.size)
+            o.writeInt(pn); for (i in 0 until pn) o.writeFloat(p[i])
+            val r = rms; val rn = minOf(rmsCount, r.size)
+            o.writeInt(rn); for (i in 0 until rn) o.writeFloat(r[i])
+            timeline.writeTo(o)
+        }
     }
 
     companion object {
         const val PEAK_HZ = 200
         const val RMS_HZ = 100
+        private const val CACHE_MAGIC = 0x554E4D58 // "UNMX"
+        private const val CACHE_VERSION = 2
 
-        fun load(f: File): Envelope = Envelope().apply {
+        /** 保存済みキャッシュを読み込む。古い形式や壊れたファイルなら null を返して作り直す */
+        fun loadCache(f: File): Cache? = runCatching {
             DataInputStream(f.inputStream().buffered()).use { i ->
-                val p = i.readInt(); peaks = FloatArray(maxOf(p, 1)) { if (it < p) i.readFloat() else 0f }; peakCount = p
-                val r = i.readInt(); rms = FloatArray(maxOf(r, 1)) { if (it < r) i.readFloat() else 0f }; rmsCount = r
+                if (i.readInt() != CACHE_MAGIC) return null
+                if (i.readInt() != CACHE_VERSION) return null
+                val totalFrames44 = i.readLong()
+                val env = Envelope().apply {
+                    val p = i.readInt(); peaks = FloatArray(maxOf(p, 1)) { if (it < p) i.readFloat() else 0f }; peakCount = p
+                    val r = i.readInt(); rms = FloatArray(maxOf(r, 1)) { if (it < r) i.readFloat() else 0f }; rmsCount = r
+                }
+                val timeline = PtsTimeline.readFrom(i)
+                Cache(env, totalFrames44, timeline)
             }
-        }
+        }.getOrNull()
     }
 }
 
@@ -205,49 +244,5 @@ class SegmentSplitter(
 
     fun finish() {
         if (seg >= 0) sink.end(seg)
-    }
-}
-
-/**
- * 再生の飛び先のずれを測る。
- * mp3（特に可変ビットレート）は、標準プレーヤーが飛び先の時刻を推測で決めるので、長いファイルでは数秒ずれる。
- * 飛んだ先を少しだけデコードして、その音量の形が波形（頭から正確に読んだもの）のどこに一致するかを探す。
- */
-object SeekAlign {
-    /**
-     * @param snippet 飛んだ先から読んだ 10ms ごとの音量
-     * @param claimedBin プレーヤーが「ここだ」と思っている位置（10ms 単位）
-     * @return 本当の位置 - claimedBin（10ms 単位）。はっきりしないときは null
-     */
-    fun findOffset(snippet: FloatArray, env: Envelope, claimedBin: Int, searchBins: Int = 1500): Int? {
-        val n = snippet.size
-        if (n < 50) return null
-        val a = FloatArray(n) { kotlin.math.ln(snippet[it] + 1e-4f) }
-        val ma = a.average().toFloat()
-        var va = 0f
-        for (i in 0 until n) { a[i] -= ma; va += a[i] * a[i] }
-        if (va < n * 0.05f) return null   // ほぼ一定（無音など）では決められない
-        val ready = env.rmsReady
-        var best = Int.MIN_VALUE
-        var bestScore = -1f
-        var second = -1f
-        val b = FloatArray(n)
-        for (lag in -searchBins..searchBins) {
-            val start = claimedBin + lag
-            if (start < 0 || start + n > ready) continue
-            var mb = 0f
-            for (i in 0 until n) { b[i] = kotlin.math.ln(env.rmsAt(start + i) + 1e-4f); mb += b[i] }
-            mb /= n
-            var dot = 0f; var vb = 0f
-            for (i in 0 until n) { val x = b[i] - mb; dot += a[i] * x; vb += x * x }
-            if (vb <= 0f) continue
-            val score = dot / kotlin.math.sqrt(va * vb)
-            if (score > bestScore) {
-                if (kotlin.math.abs(lag - best) > 20) second = bestScore
-                bestScore = score; best = lag
-            } else if (kotlin.math.abs(lag - best) > 20 && score > second) second = score
-        }
-        // 一致がはっきりしているときだけ採用（くり返しの多い曲で別の小節に合ってしまうのを防ぐ）
-        return if (bestScore > 0.7f && bestScore - second > 0.03f) best else null
     }
 }

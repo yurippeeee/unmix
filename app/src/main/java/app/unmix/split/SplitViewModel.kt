@@ -8,6 +8,8 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.unmix.audio.AudioDecoder
+import app.unmix.audio.AudioSource
+import app.unmix.audio.PtsTimeline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -61,8 +63,11 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<SplitUiState> = _state
 
     private var uri: Uri? = null
+    private var source: AudioSource? = null
     private var player: UriPlayer? = null
     private var envelope = Envelope()
+    @Volatile private var timeline = PtsTimeline()
+    private var openJob: Job? = null
     private var waveJob: Job? = null
     private var ticker: Job? = null
     private var stopAt = Long.MAX_VALUE
@@ -88,50 +93,97 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun open(u: Uri, name: String, restore: Boolean) {
         release()
-        val p = runCatching { UriPlayer(ctx, u) { envelope.takeIf { _state.value.waveProgress >= 100 || it.readyFrames > 0 } } }.getOrElse {
-            _state.update { s -> s.copy(message = if (restore) null else "開けませんでした: ${it.message}") }
-            return
-        }
-        uri = u
-        p.onEnded = { _state.update { s -> s.copy(isPlaying = false, playingSegment = -1) } }
-        player = p
-        val markers = if (restore) markersFile.takeIf { it.exists() }?.readLines()?.mapNotNull { it.toLongOrNull() }?.sorted().orEmpty() else emptyList()
         _state.update {
             it.copy(
-                name = name, totalFrames = p.totalFrames, positionFrames = 0, markers = markers,
-                baseName = name.substringBeforeLast('.'), overview = FloatArray(0), zoom = FloatArray(0),
+                name = name, totalFrames = 0, positionFrames = 0, isPlaying = false,
+                playingSegment = -1, overview = FloatArray(0), zoom = FloatArray(0),
+                busy = if (restore) null else "読み込み中", progress = 0,
             )
         }
-        // 波形: 保存済みならすぐ使う。無ければ裏で作る（その間も再生・区切りはできる）
-        val cached = if (envFile.exists()) runCatching { Envelope.load(envFile) }.getOrNull() else null
-        if (cached != null) {
-            envelope = cached
-            _state.update { it.copy(waveProgress = 100) }
-            refreshWave()
-        } else buildWave(u)
+        openJob = viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val src = AudioSource.open(ctx, u)
+                    val cached = if (envFile.exists()) Envelope.loadCache(envFile) else null
+                    val tl = cached?.timeline ?: PtsTimeline()
+                    if (cached != null && cached.totalFrames44 > 0) {
+                        src.totalSamples = src.fromFrames44(cached.totalFrames44)
+                    }
+                    val p = UriPlayer(ctx, u, src) { timeline }
+                    Triple(src, p, cached to tl)
+                }
+            }
+            if (!isActive) {
+                loaded.getOrNull()?.second?.release()
+                return@launch
+            }
+            val (src, p, cachePair) = loaded.getOrElse { e ->
+                _state.update { s ->
+                    s.copy(busy = null, message = if (restore) null else "開けませんでした: ${e.message}")
+                }
+                return@launch
+            }
+            val (cached, tl) = cachePair
+            uri = u
+            source = src
+            timeline = tl
+            p.onEnded = { _state.update { s -> s.copy(isPlaying = false, playingSegment = -1) } }
+            player = p
+            val markers = if (restore) {
+                markersFile.takeIf { it.exists() }?.readLines()?.mapNotNull { it.toLongOrNull() }?.sorted().orEmpty()
+            } else emptyList()
+            val total = cached?.totalFrames44?.takeIf { it > 0 } ?: p.totalFrames
+            _state.update {
+                it.copy(
+                    name = name, totalFrames = total, positionFrames = 0, markers = markers,
+                    baseName = name.substringBeforeLast('.'), overview = FloatArray(0), zoom = FloatArray(0),
+                    busy = null, progress = 0,
+                )
+            }
+            // 波形: 保存済みならすぐ使う。無ければ裏で作る（その間も再生・区切りはできる）
+            if (cached != null) {
+                envelope = cached.envelope
+                _state.update { it.copy(waveProgress = 100) }
+                refreshWave()
+            } else {
+                buildWave(u, src)
+            }
+        }
     }
 
-    private fun buildWave(u: Uri) {
+    private fun buildWave(u: Uri, src: AudioSource) {
         val env = Envelope()
+        val tl = PtsTimeline()
         envelope = env
+        timeline = tl
         _state.update { it.copy(waveProgress = 0) }
         waveJob = viewModelScope.launch(Dispatchers.Default) {
             var lastUi = 0L
             val r = runCatching {
                 AudioDecoder.decodePcm(ctx, u, { !isActive }, { p ->
                     val now = System.currentTimeMillis()
-                    if (now - lastUi > 500) {
+                    if (now - lastUi > 400) {
                         lastUi = now
                         _state.update { it.copy(waveProgress = (p * 100).toInt().coerceAtMost(99)) }
                         refreshWave()
                     }
-                }) { pcm, frames, ch, sr -> env.push(pcm, frames, ch, sr) }
+                }, timeline = tl, source = src) { pcm, frames, ch, sr -> env.push(pcm, frames, ch, sr) }
             }
             if (r.isSuccess) {
                 env.finish()
-                runCatching { env.save(envFile) }
-                // 実際の長さで補正（VBR の mp3 などは再生側の長さが少しずれることがある）
-                _state.update { it.copy(waveProgress = 100, totalFrames = maxOf(it.totalFrames, env.readyFrames)) }
+                val info = r.getOrThrow()
+                val exact44 = if (info.decodedSamples > 0 && info.sampleRate > 0) {
+                    info.decodedSamples * SplitCore.RATE / info.sampleRate
+                } else {
+                    env.readyFrames
+                }
+                if (info.decodedSamples > 0) src.totalSamples = info.decodedSamples
+                runCatching { env.save(envFile, exact44, tl) }
+                // 実デコード長で確定（VBR 等でメタデータの長さが不正確なファイルでも波形と完全に一致）
+                _state.update {
+                    val total = if (exact44 > 0) exact44 else it.totalFrames
+                    it.copy(waveProgress = 100, totalFrames = total)
+                }
                 refreshWave()
             }
         }
@@ -140,8 +192,9 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     private fun refreshWave() {
         val s = _state.value
         val ov = envelope.overview(s.totalFrames, 600)
-        _state.update { it.copy(overview = ov) }
-        refreshZoom()
+        val half = 3L * SplitCore.RATE
+        val z = envelope.window(s.positionFrames - half, s.positionFrames + half, 300)
+        _state.update { it.copy(overview = ov, zoom = z) }
     }
 
     // ---- 再生 ----
@@ -158,25 +211,32 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
         ticker?.cancel()
         ticker = viewModelScope.launch {
             while (isActive && p.isPlaying) {
-                if (p.positionFrames >= stopAt) { p.pause(); break }
-                tick()
-                delay(50)
+                val pos = p.positionFrames
+                if (pos >= stopAt) { p.pause(); break }
+                updatePositionAndZoom(pos)
+                delay(33)
             }
-            _state.update { it.copy(isPlaying = false, playingSegment = -1) }
-            tick()
+            val pos = p.positionFrames
+            val half = 3L * SplitCore.RATE
+            val z = envelope.window(pos - half, pos + half, 300)
+            _state.update { it.copy(isPlaying = false, playingSegment = -1, positionFrames = pos, zoom = z) }
         }
     }
 
     fun pause() {
         player?.pause()
         ticker?.cancel()
-        _state.update { it.copy(isPlaying = false, playingSegment = -1) }
-        tick()
+        val pos = player?.positionFrames ?: _state.value.positionFrames
+        val half = 3L * SplitCore.RATE
+        val z = envelope.window(pos - half, pos + half, 300)
+        _state.update { it.copy(isPlaying = false, playingSegment = -1, positionFrames = pos, zoom = z) }
     }
 
     fun seekTo(frame: Long) {
-        player?.seekTo(frame)
-        tick()
+        val p = player ?: return
+        val clamped = frame.coerceIn(0L, _state.value.totalFrames)
+        p.seekTo(clamped)
+        updatePositionAndZoom(clamped)
     }
 
     fun seekBy(seconds: Float) = seekTo(_state.value.positionFrames + (seconds * SplitCore.RATE).toLong())
@@ -186,24 +246,15 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
         val seg = _state.value.segments.getOrNull(i) ?: return
         player?.pause()
         player?.seekTo(seg.first)
+        updatePositionAndZoom(seg.first)
         stopAt = seg.last + 1
         startPlayback(i)
     }
 
-    private var lastZoomAt = 0L
-
-    private fun tick() {
-        val p = player ?: return
-        _state.update { it.copy(positionFrames = p.positionFrames) }
-        val now = System.currentTimeMillis()
-        if (now - lastZoomAt > 80) { lastZoomAt = now; refreshZoom() }
-    }
-
-    private fun refreshZoom() {
-        val s = _state.value
+    private fun updatePositionAndZoom(pos: Long) {
         val half = 3L * SplitCore.RATE
-        val z = envelope.window(s.positionFrames - half, s.positionFrames + half, 300)
-        _state.update { it.copy(zoom = z) }
+        val z = envelope.window(pos - half, pos + half, 300)
+        _state.update { it.copy(positionFrames = pos, zoom = z) }
     }
 
     // ---- 区切り ----
@@ -245,7 +296,8 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     // ---- 書き出し（元のサンプリング周波数のまま、1回のデコードで全区間を書く） ----
 
     fun exportTo(tree: Uri) {
-        val src = uri ?: return
+        val srcUri = uri ?: return
+        val src = source
         val s = _state.value
         val count = s.segments.size
         val base = s.baseName.ifBlank { "split" }.replace(Regex("[\\\\/:*?\"<>|]"), "_")
@@ -288,7 +340,7 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
                             written++
                         }
                     })
-                    AudioDecoder.decodePcm(ctx, src, { false }, { p -> _state.update { st -> st.copy(progress = (p * 100).toInt()) } }) { pcm, n, ch, sr ->
+                    AudioDecoder.decodePcm(ctx, srcUri, { false }, { p -> _state.update { st -> st.copy(progress = (p * 100).toInt()) } }, source = src) { pcm, n, ch, sr ->
                         splitter.push(pcm, n, ch, sr)
                     }
                     splitter.finish()
@@ -304,9 +356,11 @@ class SplitViewModel(app: Application) : AndroidViewModel(app) {
     fun clearMessage() = _state.update { it.copy(message = null) }
 
     private fun release() {
-        waveJob?.cancel()
-        ticker?.cancel()
+        openJob?.cancel(); openJob = null
+        waveJob?.cancel(); waveJob = null
+        ticker?.cancel(); ticker = null
         player?.release(); player = null
+        source = null
     }
 
     override fun onCleared() = release()

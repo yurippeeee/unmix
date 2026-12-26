@@ -1,13 +1,8 @@
 package app.unmix.audio
 
 import android.content.Context
-import android.media.AudioFormat
-import android.media.MediaCodec
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.net.Uri
 import java.io.File
-import java.nio.ByteOrder
 import kotlin.math.floor
 
 /**
@@ -17,10 +12,11 @@ import kotlin.math.floor
 object AudioDecoder {
     const val TARGET_RATE = 44100
 
-    class Info(val sampleRate: Int, val channels: Int, val durationUs: Long)
+    class Info(val sampleRate: Int, val channels: Int, val durationUs: Long, val decodedSamples: Long = 0L)
 
     /**
      * デコードした PCM をブロックごとに渡す。
+     * AudioSource と共通の経路を使うため、再生シーク・波形・書き出しのサンプル位置が完全に一致する。
      * @param onPcm (インターリーブの16bit, フレーム数, チャンネル数, サンプリング周波数)
      */
     fun decodePcm(
@@ -28,169 +24,14 @@ object AudioDecoder {
         uri: Uri,
         isCancelled: () -> Boolean,
         onProgress: (Float) -> Unit,
+        timeline: PtsTimeline? = null,
+        source: AudioSource? = null,
         onPcm: (ShortArray, Int, Int, Int) -> Unit,
     ): Info {
-        val extractor = MediaExtractor()
-        extractor.setDataSource(context, uri, null)
-        val track = (0 until extractor.trackCount).firstOrNull {
-            extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-        } ?: run {
-            extractor.release()
-            error("音声トラックが見つかりません")
-        }
-        extractor.selectTrack(track)
-        val inFormat = extractor.getTrackFormat(track)
-        val mime = inFormat.getString(MediaFormat.KEY_MIME)!!
-        val durationUs = if (inFormat.containsKey(MediaFormat.KEY_DURATION)) inFormat.getLong(MediaFormat.KEY_DURATION) else 0L
-
-        val codec = MediaCodec.createDecoderByType(mime)
-        codec.configure(inFormat, null, null, 0)
-        codec.start()
-
-        var sampleRate = inFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-        var channels = inFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-        var pcmFloat = false
-        val info = MediaCodec.BufferInfo()
-        var inputDone = false
-        var outputDone = false
-        var shorts = ShortArray(16384)
-        var floats = FloatArray(16384)
-        var lastReport = -1
-
-        try {
-            while (!outputDone) {
-                if (isCancelled()) throw InterruptedException("cancelled")
-                if (!inputDone) {
-                    val inIdx = codec.dequeueInputBuffer(5_000)
-                    if (inIdx >= 0) {
-                        val buf = codec.getInputBuffer(inIdx)!!
-                        val size = extractor.readSampleData(buf, 0)
-                        if (size < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                            inputDone = true
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                            extractor.advance()
-                        }
-                    }
-                }
-                val outIdx = codec.dequeueOutputBuffer(info, 5_000)
-                when {
-                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                        val f = codec.outputFormat
-                        sampleRate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-                        channels = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        pcmFloat = f.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
-                            f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
-                    }
-                    outIdx >= 0 -> {
-                        if (info.size > 0) {
-                            val buf = codec.getOutputBuffer(outIdx)!!
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            val ordered = buf.slice().order(ByteOrder.nativeOrder())
-                            val samples = info.size / (if (pcmFloat) 4 else 2)
-                            if (shorts.size < samples) shorts = ShortArray(samples)
-                            if (pcmFloat) {
-                                if (floats.size < samples) floats = FloatArray(samples)
-                                ordered.asFloatBuffer().get(floats, 0, samples)
-                                for (i in 0 until samples) shorts[i] = (floats[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
-                            } else {
-                                ordered.asShortBuffer().get(shorts, 0, samples)
-                            }
-                            onPcm(shorts, samples / channels, channels, sampleRate)
-                            if (durationUs > 0) {
-                                val p = (info.presentationTimeUs * 1000 / durationUs).toInt()
-                                if (p != lastReport) { lastReport = p; onProgress((p / 1000f).coerceIn(0f, 1f)) }
-                            }
-                        }
-                        codec.releaseOutputBuffer(outIdx, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outputDone = true
-                    }
-                }
-            }
-        } finally {
-            codec.stop()
-            codec.release()
-            extractor.release()
-        }
-        onProgress(1f)
-        return Info(sampleRate, channels, durationUs)
-    }
-
-    /**
-     * startUs に飛んで seconds 秒だけデコードし、10ms ごとの音量（Envelope と同じ計算）を返す。
-     * @return (デコーダーが言う開始時刻 µs, 音量) 。読めなければ null
-     */
-    fun snippetRms(context: Context, uri: Uri, startUs: Long, seconds: Float): Pair<Long, FloatArray>? {
-        val ex = MediaExtractor()
-        try {
-            ex.setDataSource(context, uri, null)
-            val track = (0 until ex.trackCount).firstOrNull {
-                ex.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true
-            } ?: return null
-            ex.selectTrack(track)
-            val fmt = ex.getTrackFormat(track)
-            ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-            val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
-            codec.configure(fmt, null, null, 0)
-            codec.start()
-            var sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            var isFloat = false
-            val info = MediaCodec.BufferInfo()
-            var firstPts = -1L
-            val bins = ArrayList<Float>()
-            var sum = 0.0; var cnt = 0; var pos = 0L; var bin = 0L
-            var inputDone = false
-            val deadline = System.currentTimeMillis() + 3000
-            try {
-                while (System.currentTimeMillis() < deadline) {
-                    if (!inputDone) {
-                        val i = codec.dequeueInputBuffer(5_000)
-                        if (i >= 0) {
-                            val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
-                            if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); inputDone = true }
-                            else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
-                        }
-                    }
-                    val o = codec.dequeueOutputBuffer(info, 5_000)
-                    if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val f = codec.outputFormat
-                        sr = f.getInteger(MediaFormat.KEY_SAMPLE_RATE); ch = f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-                        isFloat = f.containsKey(MediaFormat.KEY_PCM_ENCODING) && f.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_FLOAT
-                    } else if (o >= 0) {
-                        if (info.size > 0) {
-                            if (firstPts < 0) firstPts = info.presentationTimeUs
-                            val b = codec.getOutputBuffer(o)!!
-                            b.position(info.offset); b.limit(info.offset + info.size)
-                            val bb = b.slice().order(ByteOrder.nativeOrder())
-                            val frames = info.size / ((if (isFloat) 4 else 2) * ch)
-                            for (k in 0 until frames) {
-                                var a = 0f
-                                for (c in 0 until minOf(ch, 2)) {
-                                    val v = if (isFloat) kotlin.math.abs(bb.getFloat((k * ch + c) * 4))
-                                    else kotlin.math.abs(bb.getShort((k * ch + c) * 2).toInt()) / 32768f
-                                    if (v > a) a = v
-                                }
-                                val nb = pos * 100 / sr
-                                if (nb != bin) { bins += if (cnt > 0) kotlin.math.sqrt(sum / cnt).toFloat() else 0f; sum = 0.0; cnt = 0; bin = nb }
-                                sum += (a * a).toDouble(); cnt++; pos++
-                            }
-                        }
-                        codec.releaseOutputBuffer(o, false)
-                        if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || pos >= sr * seconds) break
-                    }
-                }
-            } finally {
-                codec.stop(); codec.release()
-            }
-            return if (firstPts < 0) null else firstPts to bins.toFloatArray()
-        } catch (e: Exception) {
-            return null
-        } finally {
-            ex.release()
-        }
+        val src = source ?: AudioSource.open(context, uri)
+        val total = src.decodeAll(context, isCancelled, onProgress, timeline, onPcm)
+        val durUs = if (src.sampleRate > 0) total * 1_000_000L / src.sampleRate else 0L
+        return Info(src.sampleRate, src.channels, durUs, total)
     }
 
     /** 44.1kHz ステレオの float ブロックにして渡す（リサンプル込み） */

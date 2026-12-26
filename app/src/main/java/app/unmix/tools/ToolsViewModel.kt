@@ -13,6 +13,8 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.unmix.audio.AudioDecoder
+import app.unmix.audio.AudioSource
+import app.unmix.audio.PtsTimeline
 import app.unmix.split.UriPlayer
 import app.unmix.tune.PitchDetector
 import kotlinx.coroutines.Dispatchers
@@ -177,8 +179,8 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
     var fileCols = 0
         private set
     private var player: UriPlayer? = null
-    /** 再生の飛び先のずれを補正するための波形（解析と同時に作る） */
-    @Volatile private var fileEnvelope: app.unmix.split.Envelope? = null
+    /** 再生シークと解析位置を揃えるタイムライン */
+    @Volatile private var fileTimeline: PtsTimeline? = null
     private var fileJob: Job? = null
     private var ticker: Job? = null
 
@@ -196,17 +198,21 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
             }
         }.getOrDefault(0L)
         if (durMs <= 0) { _state.update { it.copy(message = "長さがわからないファイルです") }; return }
-        val env = app.unmix.split.Envelope()
-        fileEnvelope = env
-        player = runCatching { UriPlayer(ctx, uri) { fileEnvelope } }.getOrNull()?.also { p ->
-            p.onEnded = { _state.update { s -> s.copy(isPlaying = false) } }
+        val tl = PtsTimeline()
+        fileTimeline = tl
+        val src = runCatching { AudioSource.open(ctx, uri) }.getOrNull()
+        player = src?.let { s ->
+            runCatching { UriPlayer(ctx, uri, s) { fileTimeline } }.getOrNull()?.also { p ->
+                p.onEnded = { _state.update { st -> st.copy(isPlaying = false) } }
+            }
         }
+        val estDurMs = src?.totalFrames44?.takeIf { it > 0 }?.let { it * 1000 / RATE } ?: durMs
         // 1列あたりの時間: 短い曲は細かく（最大 50列/秒）、長い曲は全体を 1200列に
-        val cols = minOf(1200, maxOf(50, (durMs / 20).toInt()))
+        val cols = minOf(1200, maxOf(50, (estDurMs / 20).toInt()))
         val bmp = Bitmap.createBitmap(cols, analyzer.bins, Bitmap.Config.ARGB_8888).apply { eraseColor(spectrogramColor(-120f)) }
         val spectra = FloatArray(cols * analyzer.bins) { -120f }
         fileBitmap = bmp; fileSpectra = spectra; fileCols = cols
-        val total44 = durMs * RATE / 1000
+        val total44 = src?.totalFrames44?.takeIf { it > 0 } ?: (durMs * RATE / 1000)
         _state.update {
             it.copy(fileName = name, fileProgress = 0, fileTotalFrames = total44, positionFrames = 0, isPlaying = false,
                 fileVersion = it.fileVersion + 1)
@@ -243,11 +249,10 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
                         lastUi = now
                         _state.update { it.copy(fileProgress = (p * 100).toInt().coerceAtMost(99), fileVersion = it.fileVersion + 1) }
                     }
-                }) { pcm, frames, ch, sr ->
-                    env.push(pcm, frames, ch, sr)
+                }, timeline = tl, source = src) { pcm, frames, ch, sr ->
                     if (rate != sr) {
                         rate = sr
-                        samplesPerCol = durMs / 1000.0 * sr / cols
+                        samplesPerCol = estDurMs / 1000.0 * sr / cols
                         // 1列あたり最大8回 FFT（長い曲は間引いて速く）
                         hopFft = maxOf(n / 2L, (samplesPerCol / 8).toLong())
                     }
@@ -268,7 +273,6 @@ class ToolsViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             flushCol(curCol)
-            env.finish()
             _state.update {
                 it.copy(fileProgress = if (r.isSuccess) 100 else -1, fileVersion = it.fileVersion + 1,
                     message = r.exceptionOrNull()?.let { e -> if (e is InterruptedException) null else "解析できませんでした: ${e.message}" })

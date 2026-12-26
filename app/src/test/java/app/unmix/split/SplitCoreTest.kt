@@ -1,8 +1,13 @@
 package app.unmix.split
 
+import app.unmix.audio.PtsTimeline
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.DataOutputStream
+import java.io.File
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.sin
@@ -75,31 +80,36 @@ class SplitCoreTest {
         assertEquals(pcm[(24000 + 1000) * 2], s1[1000 * 2])
     }
 
-    /** 飛び先が 2.3 秒ずれていても、音量の形から本当の位置を見つける */
     @Test
-    fun seekAlignFindsTrueOffset() {
-        val sr = 44100
-        val rnd = java.util.Random(3)
-        // 60秒分の「音楽っぽい」音量変化（0.05秒ごとに音量が変わる音）
-        val step = sr / 20
-        val levels = FloatArray(1200) { 0.02f + rnd.nextFloat() * 0.5f }
-        val env = Envelope()
-        val block = ShortArray(step * 2)
-        for (k in levels.indices) {
-            for (i in 0 until step) {
-                val v = (levels[k] * sin(2 * PI * 330 * i / sr) * 32767).toInt().toShort()
-                block[2 * i] = v; block[2 * i + 1] = v
+    fun envelopeCacheRoundTripAndRejectsLegacyFormat() {
+        val tmp = File.createTempFile("env_cache", ".bin")
+        try {
+            val env = Envelope()
+            feed(pcm48(), 1000) { b, n -> env.push(b, n, 2, 48000) }
+            env.finish()
+            val tl = PtsTimeline().apply {
+                record(50_000L, 0L)
+                record(1_050_000L, 48000L)
             }
-            env.push(block, step, 2, sr)
+            val total44 = 2L * SplitCore.RATE
+            env.save(tmp, total44, tl)
+
+            val loaded = Envelope.loadCache(tmp)
+            assertNotNull(loaded)
+            loaded!!
+            assertEquals(total44, loaded.totalFrames44)
+            assertEquals(env.peakCount, loaded.envelope.peakCount)
+            assertEquals(50_000L, loaded.timeline.ptsUsForSample(0L, 48000))
+            assertEquals(1_050_000L, loaded.timeline.ptsUsForSample(48000L, 48000))
+
+            // 旧バージョン形式（マジックヘッダなし）は null を返して作り直す
+            DataOutputStream(tmp.outputStream()).use { o ->
+                o.writeInt(4); repeat(4) { o.writeFloat(0.1f) }
+                o.writeInt(2); repeat(2) { o.writeFloat(0.1f) }
+            }
+            assertNull(Envelope.loadCache(tmp))
+        } finally {
+            tmp.delete()
         }
-        env.finish()
-        // 本当は 30.0 秒の位置から 3 秒読んだが、プレーヤーは 27.7 秒だと思っている
-        val trueBin = 3000
-        val snippet = FloatArray(300) { env.rmsAt(trueBin + it) * 1.3f }   // 音量が少し違っても見つかる
-        val off = SeekAlign.findOffset(snippet, env, claimedBin = 2770)
-        println("offset bins = $off")
-        assertEquals(230, off)
-        // 無音では決めない
-        assertEquals(null, SeekAlign.findOffset(FloatArray(300) { 0.0001f }, env, 2770))
     }
 }
